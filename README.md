@@ -7,6 +7,15 @@ This package is the successor to [`ncd-red-comm`](https://github.com/ncd-io/ncd-
 the parts of that library used for wireless communication and drops the rest: there is no Node-RED
 node here and no I2C support. `ncd-red-comm` remains published, unchanged, for existing installs.
 
+## Install
+
+```bash
+npm install @ncd-io/wireless-comms
+```
+
+It depends on `serialport` 12, which has a native part. Prebuilt binaries are downloaded for common
+platforms; elsewhere a compiler is needed.
+
 ## Exports
 
 | Export | What it is |
@@ -21,85 +30,164 @@ const comms = require('@ncd-io/wireless-comms');
 const transport = new comms.NcdSerial('/dev/ttyUSB0', 115200);
 const modem = new comms.NcdDigiParser(transport);
 
+modem.on('receive_packet', (frame) => console.log(frame.mac, frame.data));
+
+var started = false;
 transport.on('ready', () => {
-	modem.send.at_command('SL').then((res) => console.log(res.data));
+	// `ready` fires again after every reconnect: do one-time setup once.
+	if(started) return;
+	started = true;
+	modem.send.at_command('SL')
+		.then((res) => console.log(res.data))
+		.catch((err) => console.log(err.error));
 });
+transport.on('closed_comms', () => console.log('link lost, retrying'));
 transport.setupSerial();
+```
+
+## Constructing a transport
+
+```js
+new comms.NcdSerial(path, baudRate, options);
+new comms.NcdTCP(host, port, options);
 ```
 
 The constructors do no I/O. Call `setupSerial()` on an `NcdSerial`, or `setupClient()` on an
 `NcdTCP`, to open the link.
 
-```js
-new comms.NcdSerial(path, baudRate, options);
-new comms.NcdTCP(host, port, options);
-comms.NcdSerial.list(); // resolves with the serial ports on this machine
-```
-
 `options` is an object and may be left out. Each key is optional.
 
 | Option | Transport | Default | Meaning |
 |---|---|---|---|
-| `reconnectMs` | both | `5000` | Milliseconds to wait before a retry. Must be above 0 |
+| `reconnectMs` | both | `5000` | Milliseconds to wait before a retry. Above 0, at most 2147483647 |
 | `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and reopened. `0` or `false` turns this off |
 | `keepAlive` | `NcdTCP` | `true` | Whether TCP keepalive is on |
-| `keepAliveInitialDelayMs` | `NcdTCP` | `0` | Idle milliseconds before the first keepalive probe. `0` leaves it to the operating system |
+| `keepAliveInitialDelayMs` | `NcdTCP` | `0` | Idle milliseconds before the first keepalive probe. See below |
 
 ```js
 new comms.NcdTCP('192.168.1.50', 2101, { reconnectMs: 2000, inactivityTimeoutSec: 0 });
 ```
 
-An unknown option, a value of the wrong type, or an extra argument throws a `TypeError`. This
-includes the `ncd-red-comm` call `new NcdTCP(host, port, false, timeout)`: the `crypto` argument is
-gone, and the timeout is now `inactivityTimeoutSec`.
+An unknown option, a value of the wrong type or out of range, or an extra argument throws a
+`TypeError`. This includes the `ncd-red-comm` call `new NcdTCP(host, port, false, timeout)`: the
+`crypto` argument is gone, and the timeout is now `inactivityTimeoutSec`.
 
-Node sets only the delay before the first keepalive probe. The interval between probes and the
-number of probes come from the operating system.
+**Keepalive.** Node passes only the delay before the first probe to the operating system, in whole
+seconds; the interval between probes and their number are the operating system's. A delay under
+1000 does not mean "use the system default": measured on Linux with Node 24, `0` gave a first probe
+after about 60 seconds, where the system default was 7200. A delay of 4000 gave about 4 seconds.
 
-`NcdSerial.list()` reports what `serialport` reports. On Linux that needs `udevadm` on the system,
-and it lists only ports with common names (`ttyS`, `ttyUSB`, `ttyACM`, `ttyAMA` and a few others).
-A port it does not list can still be opened by path.
+**Address.** `host` and `port` are plain properties and may be assigned after construction, before
+`setupClient()` is called. `setupClient()` throws if `port` is missing or out of range, and
+`setupSerial()` throws if the path is missing or the baud rate is not a number. Once a link has
+been opened that throw would come from the retry timer, where nothing can catch it, so set a valid
+address before the first `setup` call and do not clear it afterwards.
 
-## Transports
+## Using a transport
 
-Both transports behave the same way.
+| Event | Argument | When |
+|---|---|---|
+| `ready` | none | The link is open. Fires again after every reconnect |
+| `data` | one byte, as a number | Once per received byte |
+| `closed_comms` | none | The link was lost without being asked to close |
 
-| Event | When |
-|---|---|
-| `ready` | the link is open |
-| `data` | one event per received byte |
-| `closed_comms` | the link dropped unexpectedly |
+There is no `error` event and no `once()`. Errors from the port or socket are written with
+`console.log`, as are a few diagnostics.
 
-**The transport owns reconnection.** After an unexpected drop it retries until the link is back. TCP
-retries every `reconnectMs`, 5 seconds by default. Serial tries once at once, then every `reconnectMs`. A consumer does not need to
-call anything to recover from a drop.
+**The transport owns reconnection.** After an unexpected drop it retries until the link is back.
+A consumer does not need to call anything to recover.
+
+| | `NcdSerial` | `NcdTCP` |
+|---|---|---|
+| After a drop | `closed_comms`, one attempt at once, then one every `reconnectMs` | `closed_comms`, then one attempt every `reconnectMs` |
+| An attempt that fails | Logged. No event | `closed_comms` again, every time |
+
+So during a TCP outage `closed_comms` repeats every `reconnectMs`, and on serial it is emitted once.
 
 | Call | Effect |
 |---|---|
-| `write(bytes, cb)` | On an open link, sends the bytes and returns `true`. On a closed link nothing is queued: it returns `false` and `cb` is called with an error whose `code` is `ERR_NCD_NOT_CONNECTED` |
-| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is already down, makes sure one retry is pending. Does not emit `closed_comms` |
-| `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. It may be called from a `closed_comms` listener to stop the automatic retry |
+| `setupSerial()`, `setupClient()` | Opens the link. Called on a transport that already has one, replaces it |
+| `write(bytes, cb)` | Sends an array of bytes or a `Buffer`. See below |
+| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, or was never opened, makes sure one attempt is pending. Does not emit `closed_comms` |
+| `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. `cb`, if given, is called with no arguments once the link is down. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. May be called from a `closed_comms` listener to stop the automatic retry |
 | `on(event, fn)`, `removeListener(event, fn)` | Attach and detach listeners |
+| `NcdSerial.list()` | Static. Resolves with the serial ports `serialport` reports |
 
-`_available` is `true` while the link is open.
+**Writing.** `cb` is optional.
+
+- On an open link `write()` returns `true` and `cb` is called when the bytes have been handed to
+  the operating system, with an error if that failed. `true` means accepted, not delivered: a write
+  to a link that has died but not yet been noticed returns `true` and fails in `cb`.
+- On a closed link nothing is queued. `write()` returns `false`, and `cb` is called on the next
+  tick with an `Error` whose `code` is `ERR_NCD_NOT_CONNECTED`.
+
+**Is the link up?** `_available` is `true` while it is. Do not track this from `closed_comms`
+alone: `reconnect()` and the TCP inactivity timeout take the link down for `reconnectMs` without
+emitting it, and writes fail in that gap. `ready` marks the end of every gap.
+
+**Reopening after `close()`.** Wait for the `close(cb)` callback before calling `setupSerial()`
+again. A serial port reopened while the old one is still closing fails with a lock error and comes
+up one `reconnectMs` later.
+
+**Listing ports.** `NcdSerial.list()` reports what `serialport` reports. On Linux that needs
+`udevadm` on the system, and it lists only ports with common names (`ttyS`, `ttyUSB`, `ttyACM`,
+`ttyAMA` and a few others). A port it does not list can still be opened by path.
 
 ## Digi parser
 
-`NcdDigiParser` takes a transport. `send` builds frames and returns a promise for the modem's
-response:
+`new NcdDigiParser(transport)` attaches to a transport. `modem.close()` detaches it again.
+
+### Sending
+
+`send` builds a frame, writes it, and returns a promise for the modem's response.
 
 ```js
-modem.send.at_command('ID', [0x7f, 0xff]);
+modem.send.at_command('ID');                    // read
+modem.send.at_command('ID', [0x7f, 0xff]);      // write
 modem.send.remote_at_command(mac, 'NI');
 modem.send.transmit_request(mac, payloadBytes, options);
 modem.send.explicit_addressing_command(mac, source, destination, cluster, profile, payloadBytes, options);
 ```
 
-A request rejects after 5 seconds without a response, or at once if the transport refuses the write.
+`mac` is an array of 8 bytes. A payload is an array of bytes or a `Buffer`.
 
-Incoming frames are emitted by type (`receive_packet`, `transmit_status`, `modem_status` and so on),
-and every frame is also emitted as `digi_frame`. A frame type the parser has no decoder for is
-emitted as `unknown` with its raw bytes.
+The promise resolves with the decoded response frame: `at_command_response`,
+`remote_command_response` or `transmit_status`. A `transmit_status` has `hasError`, `true` when the
+delivery status is not 0.
+
+The promise rejects with a plain object, not an `Error`:
+
+| `error` | When | Other keys |
+|---|---|---|
+| `'Request timed out without response'` | 5 seconds without a response | `original`, the frame bytes |
+| `'Transport refused the write'` | At once, when the link is closed or the write fails | `original`; `cause`, the transport's `Error` |
+
+Always attach a `.catch`: a request made while the link is down rejects.
+
+### Receiving
+
+```js
+modem.on('receive_packet', (frame) => { /* frame.mac, frame.data */ });
+```
+
+| Event | Frames |
+|---|---|
+| `receive_packet`, `explicit_rx_indicator`, `modem_status`, `io_data_sample_indicator`, `node_identification_indicator`, `route_information_packet`, `aggregate_addressing_update` | Frames the modem sends unprompted, by type |
+| `unknown` | A frame type with no decoder: `{frame_type, data}` with the raw bytes |
+| `digi_frame` | Every frame, whatever its type |
+| `checksum_error`, `overflow_error` | A frame that failed its checksum or ran past its stated length. The argument is the raw bytes |
+
+Responses to a request (`at_command_response`, `remote_command_response`, `transmit_status`) are
+**not** emitted under their type name. They resolve the promise `send` returned, and they appear on
+`digi_frame`, where `frame.type` tells them apart.
+
+Every frame has `type`. Addresses are lower-case strings of colon-separated hex bytes, for example
+`00:13:a2:00:42:11:75:de`. A `receive_packet`'s sender is in `mac`; other frame types use other
+keys, such as `source_mac` on an `explicit_rx_indicator`.
+
+Setting `modem.report_rssi = true` adds `rssi` to each `receive_packet`. It is a promise for an
+`at_command('DB')` response, not a number, and it rejects if that request times out, so it needs a
+`.catch`.
 
 ## Tests
 
@@ -107,8 +195,9 @@ emitted as `unknown` with its raw bytes.
 npm test
 ```
 
-The tests run on Node 20 or later and need no hardware: the serial transport is tested against a
-stand-in for `serialport`, the TCP transport against loopback sockets.
+The tests need no hardware: the serial transport is tested against a stand-in for `serialport`, the
+TCP transport against loopback sockets. They are written for Node 20 and later and have been run
+on Node 24.
 
 ## License
 

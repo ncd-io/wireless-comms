@@ -402,3 +402,10 @@ test('close() from inside a closed_comms listener holds and leaves no retry hand
 	assert.strictEqual(tcp._available, false);
 	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
 });
+
+// RC-037: a delay too large for a timer is clamped by Node to 1 ms.
+test('a reconnectMs too large for a timer is refused', () => {
+	assert.throws(() => new NcdTCP('127.0.0.1', 1, { reconnectMs: 1e10 }), TypeError);
+	assert.throws(() => new NcdTCP('127.0.0.1', 1, { reconnectMs: 2147483648 }), TypeError);
+	assert.strictEqual(new NcdTCP('127.0.0.1', 1, { reconnectMs: 2147483647 }).tcpReconnectTime, 2147483647);
+});

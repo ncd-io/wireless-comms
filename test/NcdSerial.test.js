@@ -329,3 +329,44 @@ test('setupSerial() from inside a closed_comms listener opens one port, not two'
 	assert.strictEqual(serial._available, true);
 	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
 });
+
+// RC-036: close(cb) called back before a port that was still opening had been closed.
+test('close(cb) on a port that is still opening calls back only once it is down', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	serial.setupSerial();
+	const port = FakeSerialPort.last();
+	var opened = false, closed = false;
+	port.on('open', () => { opened = true; });
+	port.on('close', () => { closed = true; });
+	await new Promise((resolve) => serial.close(resolve));
+	assert.strictEqual(opened, true, 'the open in flight finished');
+	assert.strictEqual(closed, true, 'and the port was closed before the callback');
+	assert.strictEqual(port.isOpen, false);
+	assert.strictEqual(serial._available, false);
+});
+
+test('close(cb) on a port whose open then fails still calls back', async (t) => {
+	quiet(t);
+	FakeSerialPort.failOpen = true;
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	serial.setupSerial();
+	await new Promise((resolve) => serial.close(resolve));
+	assert.strictEqual(serial.tout, null, 'no retry was scheduled');
+});
+
+test('a second close(cb) while the first is still closing waits for the port too', async () => {
+	const { serial, port } = await opened();
+	var closed = false;
+	port.on('close', () => { closed = true; });
+	const order = [];
+	const first = new Promise((resolve) => serial.close(() => { order.push('first'); resolve(); }));
+	const second = new Promise((resolve) => serial.close(() => { order.push(closed ? 'second' : 'second-early'); resolve(); }));
+	await Promise.all([first, second]);
+	assert.deepStrictEqual(order, ['first', 'second']);
+});
+
+// RC-037: a delay too large for a timer is clamped by Node to 1 ms.
+test('a reconnectMs too large for a timer is refused', () => {
+	assert.throws(() => new NcdSerial('/dev/ttyFAKE', 115200, { reconnectMs: 2147483648 }), TypeError);
+	assert.strictEqual(new NcdSerial('/dev/ttyFAKE', 115200, { reconnectMs: 2147483647 }).serialReconnectTime, 2147483647);
+});

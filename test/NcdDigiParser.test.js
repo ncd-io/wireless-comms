@@ -226,3 +226,12 @@ test('a request rejects at once when the transport refuses the write', async (t)
 	assert.ok(Date.now() - started < 1000, 'well before the 5 s response timeout');
 	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0, 'no listener left for the frame id');
 });
+
+// RC-038: close() left the parser's error listener on the transport.
+test('close() leaves no listener of any kind on the transport', () => {
+	const transport = fakeTransport();
+	const before = transport._emitter.eventNames().length;
+	for(var i = 0; i < 12; i++) new NcdDigiParser(transport).close();
+	assert.strictEqual(transport._emitter.eventNames().length, before);
+	assert.strictEqual(transport._emitter.listenerCount('error'), 0);
+});
