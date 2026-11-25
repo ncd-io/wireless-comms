@@ -588,7 +588,7 @@ test('partialFrameTimeoutMs 0 turns the timeout off, and close() cancels a pendi
 
 // A frame too short for its type cannot be decoded; six decoders threw on one. It is refused
 // with the other validity checks, as soon as the frame type has arrived.
-const MIN_LENGTH = { 0x88: 5, 0x8a: 2, 0x8b: 7, 0x8d: 42, 0x8e: 18, 0x90: 12, 0x91: 18, 0x92: 18, 0x95: 32, 0x97: 15 };
+const MIN_LENGTH = { 0x88: 5, 0x8a: 2, 0x8b: 7, 0x8d: 42, 0x8e: 18, 0x90: 12, 0x91: 18, 0x92: 16, 0x95: 32, 0x97: 15 };
 
 test('every decoded frame type is accepted at its minimum length and refused one byte under', (t) => {
 	quiet(t);
@@ -627,4 +627,12 @@ test('a frame type with no decoder has no minimum length', () => {
 	transport.receive(apiFrame(0xa1, [0x01]));
 	assert.strictEqual(frames.length, 1);
 	assert.strictEqual(frames[0].type, 'unknown');
+});
+
+test('an I/O sample frame with no samples parses, with digital_samples 0', () => {
+	const { transport, frames } = setup();
+	transport.receive(apiFrame(0x92, MAC.concat([0xff, 0xfe, 0x01, 0x01, 0x00, 0x00, 0x00])));
+	assert.strictEqual(frames.length, 1);
+	assert.strictEqual(frames[0].digital_samples, 0);
+	assert.deepStrictEqual(frames[0].analog_samples, []);
 });
