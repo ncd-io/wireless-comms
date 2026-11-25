@@ -414,3 +414,50 @@ test('a path cleared while the port is open: a drop does not throw, the transpor
 	assert.strictEqual(serial.tout, null);
 	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
 });
+
+// RC-040: a failed open is reported by transport_error, with the error, and never by closed_comms.
+test('a port that will not open emits transport_error per attempt and no closed_comms', async (t) => {
+	quiet(t);
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	FakeSerialPort.failOpen = true;
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const errors = [];
+	var drops = 0;
+	serial.on('transport_error', (err) => errors.push(err));
+	serial.on('closed_comms', () => drops++);
+	serial.setupSerial();
+	await tick();
+	assert.strictEqual(errors.length, 1);
+	assert.ok(errors[0] instanceof Error);
+	t.mock.timers.tick(5000);
+	await tick();
+	assert.strictEqual(errors.length, 2);
+	assert.strictEqual(drops, 0);
+	serial.close();
+});
+
+test('a drop emits transport_error with the cause, then closed_comms', async (t) => {
+	quiet(t);
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = [];
+	serial.on('transport_error', (err) => events.push(['transport_error', err instanceof Error]));
+	serial.on('closed_comms', () => events.push(['closed_comms']));
+	const ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	FakeSerialPort.last().simulateDrop();
+	assert.deepStrictEqual(events, [['transport_error', true], ['closed_comms']]);
+	serial.close();
+});
+
+test('no transport_error from a port that close() caught while opening', async (t) => {
+	quiet(t);
+	FakeSerialPort.failOpen = true;
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	var failures = 0;
+	serial.on('transport_error', () => failures++);
+	serial.setupSerial();
+	serial.close();
+	await tick();
+	assert.strictEqual(failures, 0);
+});

@@ -161,20 +161,40 @@ idle. Set the address and call `setupClient()`, `setupSerial()` or `reconnect()`
 |---|---|---|
 | `ready` | none | The link is open. Fires again after every reconnect |
 | `data` | one byte, as a number | Once per received byte |
-| `closed_comms` | none | The link was lost without being asked to close |
+| `closed_comms` | none | A link that was up went down without being asked to close. Once per outage |
+| `transport_error` | the `Error` | An attempt to open the link failed, or the port or socket reported an error. Once per failed attempt |
 
-There is no `error` event and no `once()`. Errors from the port or socket are written with
-`console.log`, as are a few diagnostics.
+Both transports emit the same events for the same kind of failure:
 
-**The transport owns reconnection.** After an unexpected drop it retries until the link is back.
-A consumer does not need to call anything to recover.
+| What happened | Events |
+|---|---|
+| The link was up and dropped | `transport_error` if the drop carried an error, then `closed_comms` |
+| An attempt to open or reopen failed | `transport_error` |
+| The link came back | `ready` |
 
-| | `NcdSerial` | `NcdTCP` |
-|---|---|---|
-| After a drop | `closed_comms`, one attempt at once, then one every `reconnectMs` | `closed_comms`, then one attempt every `reconnectMs` |
-| An attempt that fails | Logged. No event | `closed_comms` again, every time |
+`closed_comms` is never emitted for a link that has not been up, so a gateway that is unreachable
+from the start produces `transport_error` on every attempt and no `closed_comms`. A drop does not
+always carry an error: a TCP peer that closes its end cleanly produces `closed_comms` alone.
 
-So during a TCP outage `closed_comms` repeats every `reconnectMs`, and on serial it is emitted once.
+`transport_error` is the way to learn why the link is down. The error is the one the operating
+system or `serialport` gave, so its `code` is what to branch on (`ECONNREFUSED`, `EHOSTUNREACH`,
+`ENOENT`, `EACCES`). During an outage it repeats every `reconnectMs`. It is not emitted for errors
+caused by a `close()`, and listening for it is optional: with no listener nothing is thrown.
+
+```js
+transport.on('transport_error', (err) => showStatus('gateway link down: ' + err.message));
+transport.on('closed_comms', () => showStatus('gateway link lost'));
+transport.on('ready', () => showStatus('gateway link up'));
+```
+
+There is no `error` event and no `once()`. Every error is also written with `console.log`, as are
+a few diagnostics.
+
+**The transport owns reconnection.** After an unexpected drop, or a first attempt that fails, it
+retries until the link is up. A consumer does not need to call anything to recover, and a
+`transport_error` listener should not call `setupSerial()`, `setupClient()` or `reconnect()`: a
+retry is already pending. After a drop serial makes one attempt at once and then one every
+`reconnectMs`; TCP makes one every `reconnectMs`.
 
 | Call | Effect |
 |---|---|

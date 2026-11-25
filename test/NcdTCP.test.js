@@ -244,16 +244,62 @@ test('close() cancels the retry loop of a link that cannot connect', async (t) =
 	await srv.stop(); // nothing listens on this port now
 	const tcp = new NcdTCP('127.0.0.1', port, { inactivityTimeoutSec: 0 });
 	tcp.tcpReconnectTime = 20;
+	var failures = 0;
+	tcp.on('transport_error', () => failures++);
+	tcp.setupClient();
+	await wait(100);
+	assert.ok(failures >= 2, 'it was retrying');
+	tcp.close();
+	const seen = failures;
+	await wait(100);
+	assert.strictEqual(failures, seen, 'and stopped');
+	assert.strictEqual(tcp.tout, null);
+});
+
+// RC-040: closed_comms means a link that was up went down. A dial that fails is reported by
+// transport_error, with the error, and never by closed_comms.
+test('a link that never connects emits transport_error per attempt and no closed_comms', async (t) => {
+	quiet(t);
+	const srv = await server();
+	const port = srv.port;
+	await srv.stop();
+	const tcp = new NcdTCP('127.0.0.1', port, { inactivityTimeoutSec: 0, reconnectMs: 20 });
+	t.after(() => tcp.close());
+	const errors = [];
 	var drops = 0;
+	tcp.on('transport_error', (err) => errors.push(err));
 	tcp.on('closed_comms', () => drops++);
 	tcp.setupClient();
 	await wait(100);
-	assert.ok(drops >= 2, 'it was retrying');
-	tcp.close();
-	const seen = drops;
-	await wait(100);
-	assert.strictEqual(drops, seen, 'and stopped');
-	assert.strictEqual(tcp.tout, null);
+	assert.ok(errors.length >= 2, 'one per failed dial');
+	assert.strictEqual(errors[0].code, 'ECONNREFUSED');
+	assert.strictEqual(drops, 0);
+});
+
+test('an outage emits closed_comms once, then transport_error for each failed re-dial', async (t) => {
+	quiet(t);
+	const { srv, tcp, events } = await connected(t, 20);
+	const errors = [];
+	tcp.on('transport_error', (err) => errors.push(err));
+	await srv.stop(); // drops the link and stops listening
+	await wait(120);
+	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+	assert.ok(errors.length >= 2, 'the re-dials were refused');
+	assert.strictEqual(errors[errors.length - 1].code, 'ECONNREFUSED');
+});
+
+test('no transport_error after close()', async (t) => {
+	quiet(t);
+	const srv = await server();
+	const port = srv.port;
+	await srv.stop();
+	const tcp = new NcdTCP('127.0.0.1', port, { inactivityTimeoutSec: 0, reconnectMs: 20 });
+	var failures = 0;
+	tcp.on('transport_error', () => failures++);
+	tcp.setupClient();
+	tcp.close(); // before the dial has had time to fail
+	await wait(60);
+	assert.strictEqual(failures, 0);
 });
 
 test('the inactivity timeout closes and re-dials, without closed_comms', async (t) => {
