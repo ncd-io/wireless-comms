@@ -20,6 +20,17 @@ platforms; elsewhere a compiler is needed.
 only `NcdTCP` and `NcdDigiParser` never loads it, so a serial module that will not load on a host
 does not stop a TCP-only program from running there. It is still installed with the package.
 
+Because of this, requiring the package does not prove the serial module works. On any host or
+image that will use a serial port, confirm it after installing:
+
+```bash
+node -e "require('@ncd-io/wireless-comms').NcdSerial"
+```
+
+It prints nothing and exits with status 0 when `serialport` and its native part load. If they do
+not, it prints the error and exits with a non-zero status, so the same line works as a build step,
+for example a `RUN` line in a Dockerfile.
+
 ## Exports
 
 | Export | What it is |
