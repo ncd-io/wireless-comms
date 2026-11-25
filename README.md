@@ -285,11 +285,7 @@ modem.on('receive_packet', (frame) => { /* frame.mac, frame.data */ });
 | `receive_packet`, `explicit_rx_indicator`, `modem_status`, `io_data_sample_indicator`, `node_identification_indicator`, `route_information_packet`, `aggregate_addressing_update` | Frames the modem sends unprompted, by type |
 | `unknown` | A frame type with no decoder: `{frame_type, data}` with the raw bytes |
 | `digi_frame` | Every frame, whatever its type |
-| `checksum_error`, `overflow_error` | A frame that failed its checksum; a frame that ran past its stated length, or stated a length above `maxFrameLength`. The argument is the raw bytes |
-| `length_error` | A frame whose stated length is too short for its frame type. The argument is the raw bytes so far |
-| `partial_frame_timeout` | A frame that stopped arriving part-way. The argument is the raw bytes |
-| `sync_lost` | `{discarded}`: that many bytes have arrived with no valid frame among them. Once per episode |
-| `sync_restored` | The first valid frame after a `sync_lost`. No argument |
+| `protocol_comms_notice` | Input the parser did not accept, and the state of the incoming stream. One event for all of it; see below |
 
 Responses to a request (`at_command_response`, `remote_command_response`, `transmit_status`) are
 **not** emitted under their type name. They resolve the promise `send` returned, and they appear on
@@ -311,33 +307,60 @@ byte, a truncated frame or line noise. It gets back in step by itself:
   `maxFrameLength`, a length long enough for its frame type, and a matching checksum. The length
   checks are made as soon as the length and type bytes arrive, without waiting for the rest.
 - **A frame too short for its type is never decoded.** Each decoded frame type has a minimum
-  length, taken from the fixed fields of Digi's frame format; a shorter one is rejected with
-  `length_error`. A frame type the parser has no decoder for has no minimum and is emitted as
+  length, taken from the fixed fields of Digi's frame format; a shorter one is rejected as
+  `frame_too_short`. A frame type the parser has no decoder for has no minimum and is emitted as
   `unknown`.
 
 Three properties bound how long a false frame can hold things up:
 
 | Property | Default | Effect | `0` |
 |---|---|---|---|
-| `maxFrameLength` | 1024 | The longest frame accepted, counted as the length field counts it (frame type through the last data byte). A frame that states more is rejected as soon as its length bytes arrive, with `overflow_error` | No limit |
-| `partialFrameTimeoutMs` | 1000 | An unfinished frame with no byte arriving for this long is rejected, with `partial_frame_timeout`. The wait is between one and two times the value | Waits forever |
-| `syncLostAfterBytes` | 1024 | Bytes discarded with no valid frame among them before `sync_lost` is emitted | Never emitted |
+| `maxFrameLength` | 1024 | The longest frame accepted, counted as the length field counts it (frame type through the last data byte). A frame that states more is rejected as soon as its length bytes arrive, as `frame_too_long` | No limit |
+| `partialFrameTimeoutMs` | 1000 | An unfinished frame with no byte arriving for this long is rejected, as `frame_timeout`. The wait is between one and two times the value | Waits forever |
+| `framingLostAfterBytes` | 1024 | Bytes discarded with no valid frame among them before the `framing_lost` notice | Never sent |
 
 Raise `maxFrameLength` if a modem delivers longer frames. Raise `partialFrameTimeoutMs` if a TCP
 link can pause for more than a second in the middle of a frame: a real frame that pauses longer
 than the limit is lost.
 
-**`sync_lost` means bytes are arriving and none of them make a frame.** The usual causes are a
-wrong baud rate, a modem that is not in API mode 1, or the wrong device on the port. It is emitted
-once, with one log line, and the per-frame log lines stop until a valid frame arrives;
-`sync_restored` marks that. One corrupt frame does not reach the threshold. It says nothing about
-a link that is silent: with a wrong baud rate and no traffic, the sign is a request that times out.
+**Notices.** Everything the parser has to say about input it did not accept is emitted as one
+event, `protocol_comms_notice`, with an object. `notice` says what happened and is always present:
+
+| `notice` | When | Other properties |
+|---|---|---|
+| `frame_too_long` | The stated length is above `maxFrameLength`, or more bytes arrived than the frame stated | `data` |
+| `frame_too_short` | The stated length is too short for the frame type | `data` |
+| `checksum_mismatch` | The whole frame arrived and its checksum does not match | `data` |
+| `frame_timeout` | A frame stopped arriving part-way | `data` |
+| `framing_lost` | `framingLostAfterBytes` bytes have been discarded with no valid frame among them. Once per episode | `discarded`, the count |
+| `framing_restored` | The first valid frame after a `framing_lost`, just before that frame's own events | none |
+
+`data` is the raw bytes of the rejected frame, as far as they had arrived. More values of `notice`
+and more properties may be added; a listener should ignore what it does not know.
+
+A notice never stops the parser, and none needs an answer. They are meant to be written to a log
+and looked at when something seems off:
 
 ```js
-modem.on('sync_lost', (info) => showStatus('receiving data that is not valid frames (' +
-	info.discarded + ' bytes). Check the baud rate and API mode.'));
-modem.on('sync_restored', () => showStatus('receiving frames'));
+modem.on('protocol_comms_notice', (n) => log.debug('wireless-comms', n));
 ```
+
+**`framing_lost` is the one worth showing.** It means bytes are arriving and none of them make a
+frame. The usual causes are a wrong baud rate, a modem that is not in API mode 1, or the wrong
+device on the port. It is sent once, with one log line, and the per-frame log lines stop until a
+valid frame arrives. One corrupt frame does not reach the threshold. It says nothing about a link
+that is silent: with a wrong baud rate and no traffic, the sign is a request that times out.
+
+```js
+modem.on('protocol_comms_notice', (n) => {
+	if(n.notice == 'framing_lost') showStatus('receiving data that is not valid frames (' +
+		n.discarded + ' bytes). Check the baud rate and API mode.');
+	if(n.notice == 'framing_restored') showStatus('receiving frames');
+});
+```
+
+Problems with the link itself are not notices. They come from the transport, as `transport_error`
+and `closed_comms`.
 
 Limits. A run of noise can contain a false frame with a matching checksum, about one candidate in
 256; the checksum is one byte and nothing here changes that. A corrupt frame whose payload holds

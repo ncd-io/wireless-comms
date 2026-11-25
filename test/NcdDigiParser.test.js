@@ -19,6 +19,10 @@ function setup(){
 // The request promises reject on timeout when no response is fed in; most tests only look at
 // what was written.
 function sent(promise){ promise.catch(() => {}); }
+// Calls fn for each protocol_comms_notice of one kind.
+function onNotice(digi, kind, fn){
+	digi.on('protocol_comms_notice', (n) => { if(n.notice == kind) fn(n); });
+}
 
 test('at_command builds an 0x08 frame and resolves with the matching response', async () => {
 	const { transport, digi } = setup();
@@ -68,7 +72,7 @@ test('a frame with a bad checksum is reported and not parsed', (t) => {
 	quiet(t);
 	const { transport, digi, frames } = setup();
 	var errors = 0;
-	digi.on('checksum_error', () => errors++);
+	onNotice(digi, 'checksum_mismatch', () => errors++);
 	const bytes = apiFrame(0x90, [...MAC, 0xff, 0xfe, 0xc1, 0x7f]);
 	bytes[bytes.length - 1] ^= 0xff;
 	transport.receive(bytes);
@@ -401,7 +405,7 @@ test('a stray start delimiter loses nothing: the frame behind it is read again',
 	quiet(t);
 	const { transport, digi, frames } = setup();
 	var overflows = 0;
-	digi.on('overflow_error', () => overflows++);
+	onNotice(digi, 'frame_too_long', () => overflows++);
 	transport.receive([0x7e]);
 	for(var i = 0; i < 3; i++) transport.receive(apiFrame(0x90, MAC.concat([0xff, 0xfe, 0x01, i])));
 	assert.strictEqual(overflows, 1, 'the impossible length is reported once');
@@ -440,7 +444,7 @@ test('a truncated frame does not take the next frame with it', (t) => {
 	quiet(t);
 	const { transport, digi, frames } = setup();
 	var errors = 0;
-	digi.on('checksum_error', () => errors++);
+	onNotice(digi, 'checksum_mismatch', () => errors++);
 	transport.receive(rx(1, 1, 1, 1, 1, 1).slice(0, 10)); // the rest never arrives
 	transport.receive(rx(2));
 	transport.receive(rx(3));
@@ -452,7 +456,7 @@ test('a corrupted frame is reported once and the frames around it are untouched'
 	quiet(t);
 	const { transport, digi, frames } = setup();
 	var errors = 0;
-	digi.on('checksum_error', () => errors++);
+	onNotice(digi, 'checksum_mismatch', () => errors++);
 	const bad = rx(9, 9);
 	bad[8] ^= 0x01;
 	transport.receive([...rx(1), ...bad, ...rx(2)]);
@@ -463,8 +467,8 @@ test('a corrupted frame is reported once and the frames around it are untouched'
 test('a start delimiter inside a valid payload is data, not a new frame', () => {
 	const { transport, digi, frames } = setup();
 	var errors = 0;
-	digi.on('checksum_error', () => errors++);
-	digi.on('overflow_error', () => errors++);
+	onNotice(digi, 'checksum_mismatch', () => errors++);
+	onNotice(digi, 'frame_too_long', () => errors++);
 	transport.receive(rx(0x7e, 0x00, 0x05, 0x90, 0x7e));
 	transport.receive(rx(4));
 	assert.strictEqual(frames.length, 2);
@@ -481,13 +485,13 @@ test('a valid frame hidden inside a corrupted one is recovered, in order', (t) =
 	assert.deepStrictEqual(frames.map((f) => f.data[0]), [5, 6]);
 });
 
-test('sustained garbage is announced once by sync_lost, delivers nothing, and ends', (t) => {
+test('sustained garbage is announced once by a framing_lost notice, delivers nothing, and ends', (t) => {
 	quiet(t);
 	const { transport, digi, frames } = setup();
 	const lost = [];
 	var restored = 0;
-	digi.on('sync_lost', (info) => lost.push(info));
-	digi.on('sync_restored', () => restored++);
+	onNotice(digi, 'framing_lost', (info) => lost.push(info));
+	onNotice(digi, 'framing_restored', () => restored++);
 	transport.receive(noise(200000, 7));
 	assert.strictEqual(lost.length, 1, 'once, not once per bad candidate');
 	assert.ok(lost[0].discarded >= 1024);
@@ -507,19 +511,19 @@ test('one corrupt frame is not a loss of sync', (t) => {
 	quiet(t);
 	const { transport, digi } = setup();
 	var lost = 0;
-	digi.on('sync_lost', () => lost++);
+	onNotice(digi, 'framing_lost', () => lost++);
 	const bad = rx(...new Array(240).fill(0x33));
 	bad[20] ^= 0x01;
 	transport.receive([...bad, ...rx(1)]);
 	assert.strictEqual(lost, 0);
 });
 
-test('syncLostAfterBytes 0 turns sync_lost off', (t) => {
+test('framingLostAfterBytes 0 turns the framing_lost notice off', (t) => {
 	quiet(t);
 	const { transport, digi } = setup();
-	digi.syncLostAfterBytes = 0;
+	digi.framingLostAfterBytes = 0;
 	var lost = 0;
-	digi.on('sync_lost', () => lost++);
+	onNotice(digi, 'framing_lost', () => lost++);
 	transport.receive(noise(20000, 3));
 	assert.strictEqual(lost, 0);
 });
@@ -543,7 +547,7 @@ test('an unfinished frame is given up after partialFrameTimeoutMs and what follo
 	const { transport, digi, frames } = setup();
 	assert.strictEqual(digi.partialFrameTimeoutMs, 1000);
 	const stale = [];
-	digi.on('partial_frame_timeout', (bytes) => stale.push(bytes));
+	onNotice(digi, 'frame_timeout', (n) => stale.push(n.data));
 	// A false header promising 800 bytes, then a real frame, then silence.
 	transport.receive([0x7e, 0x03, 0x20, 0x00]);
 	transport.receive(rx(8));
@@ -560,7 +564,7 @@ test('a frame that keeps arriving, however slowly, is not given up', (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const { transport, digi, frames } = setup();
 	var stale = 0;
-	digi.on('partial_frame_timeout', () => stale++);
+	onNotice(digi, 'frame_timeout', () => stale++);
 	for(const b of rx(1, 2, 3)){
 		transport.receive([b]);
 		t.mock.timers.tick(900);
@@ -578,7 +582,7 @@ test('partialFrameTimeoutMs 0 turns the timeout off, and close() cancels a pendi
 	assert.strictEqual(a.digi.temp.length, 3);
 	const b = setup();
 	var stale = 0;
-	b.digi.on('partial_frame_timeout', () => stale++);
+	onNotice(b.digi, 'frame_timeout', () => stale++);
 	b.transport.receive([0x7e, 0x00, 0x20]);
 	b.digi.close();
 	t.mock.timers.tick(60000);
@@ -596,7 +600,7 @@ test('every decoded frame type is accepted at its minimum length and refused one
 		const { transport, digi } = setup();
 		var frames = 0, refused = 0;
 		digi.on('digi_frame', () => frames++);
-		digi.on('length_error', () => refused++);
+		onNotice(digi, 'frame_too_short', () => refused++);
 		// The length field counts the type byte, so the body is one shorter.
 		assert.doesNotThrow(() => transport.receive(apiFrame(Number(type), new Array(min - 1).fill(1))), 'type ' + type + ' at minimum');
 		assert.strictEqual(frames, 1, 'type ' + type + ' at its minimum is delivered');
@@ -613,7 +617,7 @@ test('a frame too short for its type is refused at its fourth byte, and what fol
 	quiet(t);
 	const { transport, digi, frames } = setup();
 	const refused = [];
-	digi.on('length_error', (bytes) => refused.push(bytes));
+	onNotice(digi, 'frame_too_short', (n) => refused.push(n.data));
 	transport.receive([0x7e, 0x00, 0x02, 0x90]);
 	assert.deepStrictEqual(refused, [[0x7e, 0x00, 0x02, 0x90]]);
 	assert.deepStrictEqual(digi.temp, []);
@@ -635,4 +639,29 @@ test('an I/O sample frame with no samples parses, with digital_samples 0', () =>
 	assert.strictEqual(frames.length, 1);
 	assert.strictEqual(frames[0].digital_samples, 0);
 	assert.deepStrictEqual(frames[0].analog_samples, []);
+});
+
+test('every notice is a protocol_comms_notice object with its kind, and the old event names are gone', (t) => {
+	quiet(t);
+	const { transport, digi } = setup();
+	const seen = [];
+	digi.on('protocol_comms_notice', (n) => seen.push(n));
+	for(const old of ['checksum_error', 'overflow_error', 'length_error', 'partial_frame_timeout', 'sync_lost', 'sync_restored']){
+		digi.on(old, () => assert.fail(old + ' was emitted'));
+	}
+	const bad = rx(1);
+	bad[bad.length - 1] ^= 0xff;
+	transport.receive(bad);                        // checksum_mismatch
+	transport.receive([0x7e, 0x7e, 0x00]);         // frame_too_long, leaving 7E 00 open
+	transport.receive([0x02, 0x90]);               // frame_too_short
+	transport.receive(noise(5000, 5));             // framing_lost, among others
+	for(var i = 0; i < 40; i++) transport.receive(rx(i)); // framing_restored
+	const kinds = new Set(seen.map((n) => n.notice));
+	for(const kind of ['checksum_mismatch', 'frame_too_long', 'frame_too_short', 'framing_lost', 'framing_restored']){
+		assert.ok(kinds.has(kind), kind);
+	}
+	assert.deepStrictEqual(seen[0], { notice: 'checksum_mismatch', data: bad });
+	const lost = seen.find((n) => n.notice == 'framing_lost');
+	assert.deepStrictEqual(Object.keys(lost), ['notice', 'discarded']);
+	assert.deepStrictEqual(seen.find((n) => n.notice == 'framing_restored'), { notice: 'framing_restored' });
 });
