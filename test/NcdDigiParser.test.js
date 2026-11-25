@@ -394,3 +394,35 @@ test('send.withTimeout() refuses a value that is not a usable delay', () => {
 		assert.throws(() => digi.send.withTimeout(bad), TypeError, String(bad));
 	}
 });
+
+// RC-039: a stray 0x7E in front of a frame was read as a frame of 0x7E00 bytes, and everything
+// after it was buffered as that frame's body.
+test('a stray start delimiter costs the frame behind it and no more', () => {
+	const { transport, digi, frames } = setup();
+	var overflows = 0;
+	digi.on('overflow_error', () => overflows++);
+	transport.receive([0x7e]);
+	for(var i = 0; i < 3; i++) transport.receive(apiFrame(0x90, MAC.concat([0xff, 0xfe, 0x01, i])));
+	assert.strictEqual(overflows, 1, 'the impossible length is reported once');
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [1, 2]);
+	assert.deepStrictEqual(digi.temp, []);
+});
+
+test('maxFrameLength defaults to 1024; a frame of exactly that length is parsed, one over is refused', () => {
+	const { transport, digi, frames } = setup();
+	assert.strictEqual(digi.maxFrameLength, 1024);
+	digi.maxFrameLength = 20;
+	const body = (n) => MAC.concat([0xff, 0xfe, 0x01], new Array(n).fill(0x55));
+	transport.receive(apiFrame(0x90, body(8)));  // length 20
+	assert.strictEqual(frames.length, 1);
+	transport.receive(apiFrame(0x90, body(9)));  // length 21
+	assert.strictEqual(frames.length, 1);
+	assert.deepStrictEqual(digi.temp, []);
+});
+
+test('maxFrameLength 0 turns the limit off', () => {
+	const { transport, digi } = setup();
+	digi.maxFrameLength = 0;
+	transport.receive([0x7e, 0x7e, 0x00, 0x01]);
+	assert.strictEqual(digi.temp.length, 4, 'still waiting for 0x7E00 bytes');
+});

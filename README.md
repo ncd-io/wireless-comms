@@ -285,11 +285,19 @@ modem.on('receive_packet', (frame) => { /* frame.mac, frame.data */ });
 | `receive_packet`, `explicit_rx_indicator`, `modem_status`, `io_data_sample_indicator`, `node_identification_indicator`, `route_information_packet`, `aggregate_addressing_update` | Frames the modem sends unprompted, by type |
 | `unknown` | A frame type with no decoder: `{frame_type, data}` with the raw bytes |
 | `digi_frame` | Every frame, whatever its type |
-| `checksum_error`, `overflow_error` | A frame that failed its checksum or ran past its stated length. The argument is the raw bytes |
+| `checksum_error`, `overflow_error` | A frame that failed its checksum; a frame that ran past its stated length, or stated a length above `maxFrameLength`. The argument is the raw bytes |
 
 Responses to a request (`at_command_response`, `remote_command_response`, `transmit_status`) are
 **not** emitted under their type name. They resolve the promise `send` returned, and they appear on
 `digi_frame`, where `frame.type` tells them apart.
+
+**Frame length limit.** `modem.maxFrameLength` (default 1024) is the longest frame accepted,
+counted as the frame's own length field counts it: frame type through the last data byte. A frame
+that states more is dropped as soon as its length bytes arrive, with an `overflow_error`, and the
+parser looks for the next start delimiter. Without the limit one stray `0x7E` ahead of a frame reads
+as a 32,256-byte frame and swallows everything after it. With it, that costs the one frame behind
+the stray byte. Raise it if a modem delivers longer frames; `0` turns it off. The modem must be in
+unescaped API mode (`AP` = 1); the parser does not unescape.
 
 Every frame has `type`. Addresses are lower-case strings of colon-separated hex bytes, for example
 `00:13:a2:00:42:11:75:de`. A `receive_packet`'s sender is in `mac`; other frame types use other
