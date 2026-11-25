@@ -16,6 +16,10 @@ npm install @ncd-io/wireless-comms
 It depends on `serialport` 12, which has a native part. Prebuilt binaries are downloaded for common
 platforms; elsewhere a compiler is needed.
 
+`serialport` is loaded only when `NcdSerial` is first read from the package. A program that uses
+only `NcdTCP` and `NcdDigiParser` never loads it, so a serial module that will not load on a host
+does not stop a TCP-only program from running there. It is still installed with the package.
+
 ## Exports
 
 | Export | What it is |
