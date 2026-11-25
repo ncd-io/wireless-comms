@@ -151,6 +151,24 @@ modem.send.explicit_addressing_command(mac, source, destination, cluster, profil
 
 `mac` is an array of 8 bytes. A payload is an array of bytes or a `Buffer`.
 
+**Timeouts.** A request that gets no response rejects after a timeout. There are two defaults, both
+properties of the parser and both 5000 milliseconds:
+
+| Property | Applies to |
+|---|---|
+| `modem.localTimeoutMs` | `at_command`, which the modem answers itself |
+| `modem.remoteTimeoutMs` | `remote_at_command`, `transmit_request` and `explicit_addressing_command`, which go over the air |
+
+`send.withTimeout(ms)` sets the timeout for one call, whichever kind it is:
+
+```js
+modem.send.withTimeout(30000).at_command('ED', [5]);   // a slow local command
+modem.send.withTimeout(500).at_command('DB');
+```
+
+It returns a view of `send` that carries the value. `send` itself, the defaults and other requests
+in flight are not affected. The value must be above 0 and at most 2147483647.
+
 The promise resolves with the decoded response frame: `at_command_response`,
 `remote_command_response` or `transmit_status`. A `transmit_status` has `hasError`, `true` when the
 delivery status is not 0.
@@ -159,7 +177,7 @@ The promise rejects with a plain object, not an `Error`:
 
 | `error` | When | Other keys |
 |---|---|---|
-| `'Request timed out without response'` | 5 seconds without a response | `original`, the frame bytes |
+| `'Request timed out without response'` | No response within the timeout | `original`, the frame bytes |
 | `'Transport refused the write'` | At once, when the link is closed or the write fails | `original`; `cause`, the transport's `Error` |
 
 Always attach a `.catch`: a request made while the link is down rejects.
@@ -188,8 +206,8 @@ keys, such as `source_mac` on an `explicit_rx_indicator`.
 Setting `modem.report_rssi = true` adds `rssi` to each `receive_packet`. It is a promise, not a
 number: it resolves with the response to an `at_command('DB')`, and the signal strength is
 `response.data[0]`, in dBm below zero. The promise never rejects. If the read fails or times out it
-resolves with `{data: [0]}`, and 0 is not a value a real reading takes. A failed read takes up to
-5 seconds to resolve.
+resolves with `{data: [0]}`, and 0 is not a value a real reading takes. A read that times out
+takes `localTimeoutMs` to resolve.
 
 ## Tests
 

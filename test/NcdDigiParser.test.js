@@ -10,7 +10,8 @@ const MAC = [0x00, 0x13, 0xa2, 0x00, 0x41, 0x8c, 0x5f, 0x10];
 function setup(){
 	const transport = fakeTransport();
 	const digi = new NcdDigiParser(transport);
-	digi._timoutLimit = 50;
+	digi.localTimeoutMs = 50;
+	digi.remoteTimeoutMs = 50;
 	const frames = [];
 	digi.on('digi_frame', (f) => frames.push(f));
 	return { transport, digi, frames };
@@ -214,7 +215,8 @@ test('node identification: the optional fields appear only when the frame holds 
 test('a request rejects at once when the transport refuses the write', async (t) => {
 	quiet(t);
 	const { transport, digi } = setup();
-	digi._timoutLimit = 5000;
+	digi.localTimeoutMs = 5000;
+	digi.remoteTimeoutMs = 5000;
 	transport.available = false;
 	const started = Date.now();
 	await assert.rejects(digi.send.at_command('SL'), (err) => {
@@ -275,4 +277,120 @@ test('report_rssi off: no rssi key and no DB read', () => {
 	transport.receive(apiFrame(0x90, [...MAC, 0xff, 0xfe, 0xc1, 0x7f]));
 	assert.strictEqual('rssi' in frames[0], false);
 	assert.strictEqual(transport.written.length, 0);
+});
+
+// Request timeouts: one default for requests the modem answers itself, one for requests that go
+// over the air, and withTimeout() for a single call.
+function timed(t){
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const transport = fakeTransport();
+	const digi = new NcdDigiParser(transport);
+	// Records how each request ended, so a test can look without awaiting.
+	const watch = (promise) => {
+		const state = { settled: false };
+		promise.then(() => { state.settled = 'resolved'; }, (err) => { state.settled = err.error; });
+		return state;
+	};
+	const flush = () => new Promise((resolve) => setImmediate(resolve));
+	return { digi, watch, flush };
+}
+const TIMED_OUT = 'Request timed out without response';
+
+test('both request timeouts default to 5 seconds', () => {
+	const digi = new NcdDigiParser(fakeTransport());
+	assert.strictEqual(digi.localTimeoutMs, 5000);
+	assert.strictEqual(digi.remoteTimeoutMs, 5000);
+});
+
+test('localTimeoutMs governs AT commands and nothing else', async (t) => {
+	quiet(t);
+	const { digi, watch, flush } = timed(t);
+	digi.localTimeoutMs = 100;
+	const at = watch(digi.send.at_command('ID'));
+	const queued = watch(digi.send.at_command('ID', undefined, true));
+	const remoteAt = watch(digi.send.remote_at_command(MAC, 'NI'));
+	const tx = watch(digi.send.transmit_request(MAC, [1]));
+	const explicit = watch(digi.send.explicit_addressing_command(MAC, 1, 2, [0, 3], [0, 4], [1]));
+	t.mock.timers.tick(100);
+	await flush();
+	assert.strictEqual(at.settled, TIMED_OUT);
+	assert.strictEqual(queued.settled, TIMED_OUT);
+	assert.strictEqual(remoteAt.settled, false);
+	assert.strictEqual(tx.settled, false);
+	assert.strictEqual(explicit.settled, false);
+	t.mock.timers.tick(4900);
+	await flush();
+	assert.strictEqual(remoteAt.settled, TIMED_OUT);
+	assert.strictEqual(tx.settled, TIMED_OUT);
+	assert.strictEqual(explicit.settled, TIMED_OUT);
+});
+
+test('remoteTimeoutMs governs over-the-air requests and nothing else', async (t) => {
+	quiet(t);
+	const { digi, watch, flush } = timed(t);
+	digi.remoteTimeoutMs = 100;
+	const at = watch(digi.send.at_command('ID'));
+	const remoteAt = watch(digi.send.remote_at_command(MAC, 'NI'));
+	const tx = watch(digi.send.transmit_request(MAC, [1]));
+	t.mock.timers.tick(100);
+	await flush();
+	assert.strictEqual(at.settled, false);
+	assert.strictEqual(remoteAt.settled, TIMED_OUT);
+	assert.strictEqual(tx.settled, TIMED_OUT);
+});
+
+test('send.withTimeout() sets the timeout of one call, shorter or longer than the default', async (t) => {
+	quiet(t);
+	const { digi, watch, flush } = timed(t);
+	const quick = watch(digi.send.withTimeout(200).at_command('DB'));
+	const normal = watch(digi.send.at_command('ID'));
+	const slow = watch(digi.send.withTimeout(30000).at_command('ED', [5]));
+	const quickTx = watch(digi.send.withTimeout(200).transmit_request(MAC, [1]));
+	const quickRemote = watch(digi.send.withTimeout(200).remote_at_command(MAC, 'NI'));
+	const quickExplicit = watch(digi.send.withTimeout(200).explicit_addressing_command(MAC, 1, 2, [0, 3], [0, 4], [1]));
+	t.mock.timers.tick(200);
+	await flush();
+	assert.strictEqual(quick.settled, TIMED_OUT);
+	assert.strictEqual(quickTx.settled, TIMED_OUT);
+	assert.strictEqual(quickRemote.settled, TIMED_OUT);
+	assert.strictEqual(quickExplicit.settled, TIMED_OUT);
+	assert.strictEqual(normal.settled, false);
+	t.mock.timers.tick(4800);
+	await flush();
+	assert.strictEqual(normal.settled, TIMED_OUT);
+	assert.strictEqual(slow.settled, false);
+	t.mock.timers.tick(25000);
+	await flush();
+	assert.strictEqual(slow.settled, TIMED_OUT);
+});
+
+test('send.withTimeout() leaves send and the defaults as they were', async (t) => {
+	quiet(t);
+	const { digi, watch, flush } = timed(t);
+	const send = digi.send;
+	const bound = digi.send.withTimeout(200);
+	assert.notStrictEqual(bound, send);
+	assert.strictEqual(digi.send, send);
+	assert.strictEqual(digi.localTimeoutMs, 5000);
+	bound.at_command('DB').catch(() => {});
+	const after = watch(digi.send.at_command('ID'));
+	t.mock.timers.tick(4999);
+	await flush();
+	assert.strictEqual(after.settled, false, 'a later plain call still gets the default');
+});
+
+test('a request sent with withTimeout() still resolves with its response', async () => {
+	const { transport, digi } = setup();
+	const pending = digi.send.withTimeout(1000).at_command('ID');
+	const id = transport.written[0][4];
+	transport.receive(apiFrame(0x88, [id, 0x49, 0x44, 0x00, 0x7f, 0xff]));
+	const res = await pending;
+	assert.deepStrictEqual(res.data, [0x7f, 0xff]);
+});
+
+test('send.withTimeout() refuses a value that is not a usable delay', () => {
+	const digi = new NcdDigiParser(fakeTransport());
+	for(const bad of [0, -1, NaN, Infinity, '500', null, undefined, 2147483648]){
+		assert.throws(() => digi.send.withTimeout(bad), TypeError, String(bad));
+	}
 });
