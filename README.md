@@ -20,8 +20,9 @@ platforms; elsewhere a compiler is needed.
 only `NcdTCP` and `NcdDigiParser` never loads it, so a serial module that will not load on a host
 does not stop a TCP-only program from running there. It is still installed with the package.
 
-Because of this, requiring the package does not prove the serial module works. On any host or
-image that will use a serial port, confirm it after installing:
+Because of this, requiring the package does not prove the serial module works. A running program
+asks with `serialSupport()`, described below. For an install or an image build, where an exit
+status is what is wanted, confirm it with:
 
 ```bash
 node -e "require('@ncd-io/wireless-comms').NcdSerial"
@@ -38,6 +39,7 @@ for example a `RUN` line in a Dockerfile.
 | `NcdSerial` | Transport over a serial port |
 | `NcdTCP` | Transport over a TCP socket |
 | `NcdDigiParser` | Builds and parses Digi XBee API frames over either transport |
+| `serialSupport` | Function. Reports whether a serial port can work on this host |
 
 ```js
 const comms = require('@ncd-io/wireless-comms');
@@ -59,6 +61,54 @@ transport.on('ready', () => {
 transport.on('closed_comms', () => console.log('link lost, retrying'));
 transport.setupSerial();
 ```
+
+## Checking serial support
+
+`serialSupport()` answers one question: can a serial port work here? It gives the same kind of
+answer on bare metal, in Docker and in an LXC container, where the causes differ but the failures
+are the same three. It opens nothing and does not throw for anything to do with the host.
+
+```js
+comms.serialSupport();                 // does the serial module load?
+comms.serialSupport('/dev/ttymxc2');   // and is that device present and usable by this process?
+```
+
+It returns `{ ok: true }`, or `{ ok: false, reason, error }`:
+
+| `reason` | Meaning | Usual cause |
+|---|---|---|
+| `'module'` | `serialport` or its native part will not load | The binary does not match the host's or the container's processor or C library |
+| `'missing'` | Nothing exists at the path | The device was not passed into the container, or the path is wrong |
+| `'permission'` | The path exists and this process may not read and write it | The user is not in the device's group, or the container's device rules forbid it |
+| `'other'` | The path could not be checked | See `error` |
+
+`error` is the underlying `Error`, for logging.
+
+**Intended use.** Call it once at start-up, before `setupSerial()`, and report the result in plain
+words, or use it to decide whether to offer serial at all:
+
+```js
+const support = comms.serialSupport(path);
+if(!support.ok){
+	const why = {
+		module: 'the serial module is not available on this system',
+		missing: 'there is no device at ' + path,
+		permission: 'this process is not allowed to open ' + path
+	}[support.reason] || 'the port could not be checked';
+	console.log('Serial is not usable: ' + why + ' (' + support.error.message + ')');
+}
+```
+
+Without this, the first two failures only show as a line in the log every `reconnectMs` while the
+transport retries, and the third as a failure to load `NcdSerial`.
+
+**Limits.**
+
+- A pass is not a guarantee. Some container device rules refuse only at the moment of opening, and
+  a path that exists but is not a serial device also passes. `setupSerial()` is the real test.
+- On Windows only the module is checked, whatever path is given: COM ports are not files.
+- It is a point-in-time answer. A USB adapter unplugged later is a drop, which the transport
+  handles by itself.
 
 ## Constructing a transport
 
