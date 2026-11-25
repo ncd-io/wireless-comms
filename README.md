@@ -185,9 +185,11 @@ Every frame has `type`. Addresses are lower-case strings of colon-separated hex 
 `00:13:a2:00:42:11:75:de`. A `receive_packet`'s sender is in `mac`; other frame types use other
 keys, such as `source_mac` on an `explicit_rx_indicator`.
 
-Setting `modem.report_rssi = true` adds `rssi` to each `receive_packet`. It is a promise for an
-`at_command('DB')` response, not a number, and it rejects if that request times out, so it needs a
-`.catch`.
+Setting `modem.report_rssi = true` adds `rssi` to each `receive_packet`. It is a promise, not a
+number: it resolves with the response to an `at_command('DB')`, and the signal strength is
+`response.data[0]`, in dBm below zero. The promise never rejects. If the read fails or times out it
+resolves with `{data: [0]}`, and 0 is not a value a real reading takes. A failed read takes up to
+5 seconds to resolve.
 
 ## Tests
 

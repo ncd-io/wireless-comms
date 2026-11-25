@@ -235,3 +235,44 @@ test('close() leaves no listener of any kind on the transport', () => {
 	assert.strictEqual(transport._emitter.eventNames().length, before);
 	assert.strictEqual(transport._emitter.listenerCount('error'), 0);
 });
+
+// RC-012: with report_rssi on, a failed DB read rejected a promise consumers do not catch, and the
+// sensor library dropped the packet with it.
+test('report_rssi: rssi resolves with the DB response', async () => {
+	const { transport, digi, frames } = setup();
+	digi.report_rssi = true;
+	transport.receive(apiFrame(0x90, [...MAC, 0xff, 0xfe, 0xc1, 0x7f]));
+	const packet = frames.find((f) => f.type == 'receive_packet');
+	const id = transport.written[0][4];
+	assert.deepStrictEqual(transport.written[0].slice(3, 7), [0x08, id, 0x44, 0x42], 'a DB read was sent');
+	transport.receive(apiFrame(0x88, [id, 0x44, 0x42, 0x00, 0x3c]));
+	const v = await packet.rssi;
+	assert.strictEqual(v.data[0], 0x3c);
+});
+
+test('report_rssi: a DB read that times out resolves with rssi 0, it does not reject', async (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	digi.report_rssi = true;
+	transport.receive(apiFrame(0x90, [...MAC, 0xff, 0xfe, 0xc1, 0x7f]));
+	const packet = frames.find((f) => f.type == 'receive_packet');
+	const v = await packet.rssi;
+	assert.deepStrictEqual(v.data, [0]);
+});
+
+test('report_rssi: a DB read the transport refuses resolves with rssi 0', async (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	digi.report_rssi = true;
+	transport.available = false;
+	transport.receive(apiFrame(0x90, [...MAC, 0xff, 0xfe, 0xc1, 0x7f]));
+	const v = await frames.find((f) => f.type == 'receive_packet').rssi;
+	assert.deepStrictEqual(v.data, [0]);
+});
+
+test('report_rssi off: no rssi key and no DB read', () => {
+	const { transport, frames } = setup();
+	transport.receive(apiFrame(0x90, [...MAC, 0xff, 0xfe, 0xc1, 0x7f]));
+	assert.strictEqual('rssi' in frames[0], false);
+	assert.strictEqual(transport.written.length, 0);
+});
