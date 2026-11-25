@@ -397,14 +397,15 @@ test('send.withTimeout() refuses a value that is not a usable delay', () => {
 
 // RC-039: a stray 0x7E in front of a frame was read as a frame of 0x7E00 bytes, and everything
 // after it was buffered as that frame's body.
-test('a stray start delimiter costs the frame behind it and no more', () => {
+test('a stray start delimiter loses nothing: the frame behind it is read again', (t) => {
+	quiet(t);
 	const { transport, digi, frames } = setup();
 	var overflows = 0;
 	digi.on('overflow_error', () => overflows++);
 	transport.receive([0x7e]);
 	for(var i = 0; i < 3; i++) transport.receive(apiFrame(0x90, MAC.concat([0xff, 0xfe, 0x01, i])));
 	assert.strictEqual(overflows, 1, 'the impossible length is reported once');
-	assert.deepStrictEqual(frames.map((f) => f.data[0]), [1, 2]);
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [0, 1, 2]);
 	assert.deepStrictEqual(digi.temp, []);
 });
 
@@ -425,4 +426,162 @@ test('maxFrameLength 0 turns the limit off', () => {
 	digi.maxFrameLength = 0;
 	transport.receive([0x7e, 0x7e, 0x00, 0x01]);
 	assert.strictEqual(digi.temp.length, 4, 'still waiting for 0x7E00 bytes');
+});
+
+const rx = (...payload) => apiFrame(0x90, MAC.concat([0xff, 0xfe, 0x01], payload));
+// Deterministic noise, so a failure can be reproduced.
+function noise(n, seed){
+	var out = [], x = seed;
+	for(var i = 0; i < n; i++){ x = (Math.imul(x, 1664525) + 1013904223) >>> 0; out.push(x >>> 24); }
+	return out;
+}
+
+test('a truncated frame does not take the next frame with it', (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	var errors = 0;
+	digi.on('checksum_error', () => errors++);
+	transport.receive(rx(1, 1, 1, 1, 1, 1).slice(0, 10)); // the rest never arrives
+	transport.receive(rx(2));
+	transport.receive(rx(3));
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [2, 3]);
+	assert.strictEqual(errors, 1);
+});
+
+test('a corrupted frame is reported once and the frames around it are untouched', (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	var errors = 0;
+	digi.on('checksum_error', () => errors++);
+	const bad = rx(9, 9);
+	bad[8] ^= 0x01;
+	transport.receive([...rx(1), ...bad, ...rx(2)]);
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [1, 2]);
+	assert.strictEqual(errors, 1);
+});
+
+test('a start delimiter inside a valid payload is data, not a new frame', () => {
+	const { transport, digi, frames } = setup();
+	var errors = 0;
+	digi.on('checksum_error', () => errors++);
+	digi.on('overflow_error', () => errors++);
+	transport.receive(rx(0x7e, 0x00, 0x05, 0x90, 0x7e));
+	transport.receive(rx(4));
+	assert.strictEqual(frames.length, 2);
+	assert.deepStrictEqual(frames[0].data, [0x7e, 0x00, 0x05, 0x90, 0x7e]);
+	assert.strictEqual(errors, 0);
+});
+
+test('a valid frame hidden inside a corrupted one is recovered, in order', (t) => {
+	quiet(t);
+	const { transport, frames } = setup();
+	const outer = rx(...rx(5), 0xaa); // a whole frame as the payload of another
+	outer[outer.length - 1] ^= 0xff;  // and the outer one is corrupt
+	transport.receive([...outer, ...rx(6)]);
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [5, 6]);
+});
+
+test('sustained garbage is announced once by sync_lost, delivers nothing, and ends', (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	const lost = [];
+	var restored = 0;
+	digi.on('sync_lost', (info) => lost.push(info));
+	digi.on('sync_restored', () => restored++);
+	transport.receive(noise(200000, 7));
+	assert.strictEqual(lost.length, 1, 'once, not once per bad candidate');
+	assert.ok(lost[0].discarded >= 1024);
+	assert.strictEqual(frames.length, 0);
+	assert.ok(digi.temp.length <= 1024 + 4, 'never holds more than one candidate');
+	// The stream comes good: whatever candidate was open is worked through and frames flow.
+	for(var i = 0; i < 80; i++) transport.receive(rx(i));
+	assert.strictEqual(restored, 1);
+	assert.ok(frames.length >= 76, 'at most a few lost to the open candidate: ' + frames.length);
+	assert.strictEqual(frames[frames.length - 1].data[0], 79);
+	// A second episode is announced again.
+	transport.receive(noise(20000, 11));
+	assert.strictEqual(lost.length, 2);
+});
+
+test('one corrupt frame is not a loss of sync', (t) => {
+	quiet(t);
+	const { transport, digi } = setup();
+	var lost = 0;
+	digi.on('sync_lost', () => lost++);
+	const bad = rx(...new Array(240).fill(0x33));
+	bad[20] ^= 0x01;
+	transport.receive([...bad, ...rx(1)]);
+	assert.strictEqual(lost, 0);
+});
+
+test('syncLostAfterBytes 0 turns sync_lost off', (t) => {
+	quiet(t);
+	const { transport, digi } = setup();
+	digi.syncLostAfterBytes = 0;
+	var lost = 0;
+	digi.on('sync_lost', () => lost++);
+	transport.receive(noise(20000, 3));
+	assert.strictEqual(lost, 0);
+});
+
+test('worst-case input is worked through quickly', (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	const started = Date.now();
+	transport.receive(new Array(50000).fill(0x7e));
+	// Every byte opens a candidate that is long, plausible and wrong.
+	for(var i = 0; i < 200; i++) transport.receive([0x7e, 0x03, 0xff, ...new Array(300).fill(0x7e)]);
+	transport.receive(new Array(2000).fill([0x7e, 0x00, 0x02]).flat());
+	assert.ok(Date.now() - started < 5000, 'took ' + (Date.now() - started) + ' ms');
+	assert.strictEqual(frames.length, 0);
+	assert.ok(digi.temp.length <= 1024 + 4);
+});
+
+test('an unfinished frame is given up after partialFrameTimeoutMs and what follows it is read', (t) => {
+	quiet(t);
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const { transport, digi, frames } = setup();
+	assert.strictEqual(digi.partialFrameTimeoutMs, 1000);
+	const stale = [];
+	digi.on('partial_frame_timeout', (bytes) => stale.push(bytes));
+	// A false header promising 800 bytes, then a real frame, then silence.
+	transport.receive([0x7e, 0x03, 0x20, 0x00]);
+	transport.receive(rx(8));
+	assert.strictEqual(frames.length, 0, 'held inside the false frame');
+	t.mock.timers.tick(1000);
+	assert.strictEqual(frames.length, 0, 'bytes arrived during the first period');
+	t.mock.timers.tick(1000);
+	assert.strictEqual(stale.length, 1);
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [8]);
+	assert.deepStrictEqual(digi.temp, []);
+});
+
+test('a frame that keeps arriving, however slowly, is not given up', (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const { transport, digi, frames } = setup();
+	var stale = 0;
+	digi.on('partial_frame_timeout', () => stale++);
+	for(const b of rx(1, 2, 3)){
+		transport.receive([b]);
+		t.mock.timers.tick(900);
+	}
+	assert.strictEqual(stale, 0);
+	assert.strictEqual(frames.length, 1);
+});
+
+test('partialFrameTimeoutMs 0 turns the timeout off, and close() cancels a pending one', (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const a = setup();
+	a.digi.partialFrameTimeoutMs = 0;
+	a.transport.receive([0x7e, 0x00, 0x20]);
+	t.mock.timers.tick(60000);
+	assert.strictEqual(a.digi.temp.length, 3);
+	const b = setup();
+	var stale = 0;
+	b.digi.on('partial_frame_timeout', () => stale++);
+	b.transport.receive([0x7e, 0x00, 0x20]);
+	b.digi.close();
+	t.mock.timers.tick(60000);
+	assert.strictEqual(stale, 0);
+	assert.strictEqual(b.digi._partialTimer, null);
 });

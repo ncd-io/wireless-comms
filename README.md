@@ -286,18 +286,56 @@ modem.on('receive_packet', (frame) => { /* frame.mac, frame.data */ });
 | `unknown` | A frame type with no decoder: `{frame_type, data}` with the raw bytes |
 | `digi_frame` | Every frame, whatever its type |
 | `checksum_error`, `overflow_error` | A frame that failed its checksum; a frame that ran past its stated length, or stated a length above `maxFrameLength`. The argument is the raw bytes |
+| `partial_frame_timeout` | A frame that stopped arriving part-way. The argument is the raw bytes |
+| `sync_lost` | `{discarded}`: that many bytes have arrived with no valid frame among them. Once per episode |
+| `sync_restored` | The first valid frame after a `sync_lost`. No argument |
 
 Responses to a request (`at_command_response`, `remote_command_response`, `transmit_status`) are
 **not** emitted under their type name. They resolve the promise `send` returned, and they appear on
 `digi_frame`, where `frame.type` tells them apart.
 
-**Frame length limit.** `modem.maxFrameLength` (default 1024) is the longest frame accepted,
-counted as the frame's own length field counts it: frame type through the last data byte. A frame
-that states more is dropped as soon as its length bytes arrive, with an `overflow_error`, and the
-parser looks for the next start delimiter. Without the limit one stray `0x7E` ahead of a frame reads
-as a 32,256-byte frame and swallows everything after it. With it, that costs the one frame behind
-the stray byte. Raise it if a modem delivers longer frames; `0` turns it off. The modem must be in
-unescaped API mode (`AP` = 1); the parser does not unescape.
+### Bad input and staying in step
+
+The parser assumes the modem is in unescaped API mode (`AP` = 1); it does not unescape. In that mode
+a `0x7E` can be a start delimiter or a data byte, so the parser can be put out of step by a stray
+byte, a truncated frame or line noise. It gets back in step by itself:
+
+- **A rejected frame gives up only its first byte.** When a candidate frame is rejected, the bytes
+  after its start delimiter are searched for the next `0x7E` and read again. A real frame that
+  began inside a false one is still delivered, in order. A stray `0x7E` ahead of a frame, or a
+  frame cut short, costs nothing beyond itself.
+- **A valid frame is never re-read.** Bytes are only read again after a rejection, so a `0x7E`
+  inside a good payload stays data.
+- **Nothing is delivered without a matching checksum**, read again or not.
+
+Three properties bound how long a false frame can hold things up:
+
+| Property | Default | Effect | `0` |
+|---|---|---|---|
+| `maxFrameLength` | 1024 | The longest frame accepted, counted as the length field counts it (frame type through the last data byte). A frame that states more is rejected as soon as its length bytes arrive, with `overflow_error` | No limit |
+| `partialFrameTimeoutMs` | 1000 | An unfinished frame with no byte arriving for this long is rejected, with `partial_frame_timeout`. The wait is between one and two times the value | Waits forever |
+| `syncLostAfterBytes` | 1024 | Bytes discarded with no valid frame among them before `sync_lost` is emitted | Never emitted |
+
+Raise `maxFrameLength` if a modem delivers longer frames. Raise `partialFrameTimeoutMs` if a TCP
+link can pause for more than a second in the middle of a frame: a real frame that pauses longer
+than the limit is lost.
+
+**`sync_lost` means bytes are arriving and none of them make a frame.** The usual causes are a
+wrong baud rate, a modem that is not in API mode 1, or the wrong device on the port. It is emitted
+once, with one log line, and the per-frame log lines stop until a valid frame arrives;
+`sync_restored` marks that. One corrupt frame does not reach the threshold. It says nothing about
+a link that is silent: with a wrong baud rate and no traffic, the sign is a request that times out.
+
+```js
+modem.on('sync_lost', (info) => showStatus('receiving data that is not valid frames (' +
+	info.discarded + ' bytes). Check the baud rate and API mode.'));
+modem.on('sync_restored', () => showStatus('receiving frames'));
+```
+
+Limits. A run of noise can contain a false frame with a matching checksum, about one candidate in
+256; the checksum is one byte and nothing here changes that. A corrupt frame whose payload holds
+something that looks like a frame header can delay the frames behind it until that false frame is
+filled or times out; they are then delivered, late.
 
 Every frame has `type`. Addresses are lower-case strings of colon-separated hex bytes, for example
 `00:13:a2:00:42:11:75:de`. A `receive_packet`'s sender is in `mac`; other frame types use other
