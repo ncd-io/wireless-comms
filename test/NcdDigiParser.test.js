@@ -585,3 +585,46 @@ test('partialFrameTimeoutMs 0 turns the timeout off, and close() cancels a pendi
 	assert.strictEqual(stale, 0);
 	assert.strictEqual(b.digi._partialTimer, null);
 });
+
+// A frame too short for its type cannot be decoded; six decoders threw on one. It is refused
+// with the other validity checks, as soon as the frame type has arrived.
+const MIN_LENGTH = { 0x88: 5, 0x8a: 2, 0x8b: 7, 0x8d: 42, 0x8e: 18, 0x90: 12, 0x91: 18, 0x92: 18, 0x95: 32, 0x97: 15 };
+
+test('every decoded frame type is accepted at its minimum length and refused one byte under', (t) => {
+	quiet(t);
+	for(const [type, min] of Object.entries(MIN_LENGTH)){
+		const { transport, digi } = setup();
+		var frames = 0, refused = 0;
+		digi.on('digi_frame', () => frames++);
+		digi.on('length_error', () => refused++);
+		// The length field counts the type byte, so the body is one shorter.
+		assert.doesNotThrow(() => transport.receive(apiFrame(Number(type), new Array(min - 1).fill(1))), 'type ' + type + ' at minimum');
+		assert.strictEqual(frames, 1, 'type ' + type + ' at its minimum is delivered');
+		if(min > 2){ // a body cannot be shorter than one byte and still be a frame
+			assert.doesNotThrow(() => transport.receive(apiFrame(Number(type), new Array(min - 2).fill(1))), 'type ' + type + ' one under');
+			assert.strictEqual(frames, 1, 'type ' + type + ' one under is not delivered');
+			assert.strictEqual(refused, 1, 'type ' + type + ' one under is reported');
+		}
+		digi.close();
+	}
+});
+
+test('a frame too short for its type is refused at its fourth byte, and what follows is read', (t) => {
+	quiet(t);
+	const { transport, digi, frames } = setup();
+	const refused = [];
+	digi.on('length_error', (bytes) => refused.push(bytes));
+	transport.receive([0x7e, 0x00, 0x02, 0x90]);
+	assert.deepStrictEqual(refused, [[0x7e, 0x00, 0x02, 0x90]]);
+	assert.deepStrictEqual(digi.temp, []);
+	transport.receive([0x01, 0x6e]); // the rest of that short frame
+	transport.receive(apiFrame(0x90, MAC.concat([0xff, 0xfe, 0x01, 0x05])));
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [5]);
+});
+
+test('a frame type with no decoder has no minimum length', () => {
+	const { transport, frames } = setup();
+	transport.receive(apiFrame(0xa1, [0x01]));
+	assert.strictEqual(frames.length, 1);
+	assert.strictEqual(frames[0].type, 'unknown');
+});

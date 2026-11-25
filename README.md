@@ -286,6 +286,7 @@ modem.on('receive_packet', (frame) => { /* frame.mac, frame.data */ });
 | `unknown` | A frame type with no decoder: `{frame_type, data}` with the raw bytes |
 | `digi_frame` | Every frame, whatever its type |
 | `checksum_error`, `overflow_error` | A frame that failed its checksum; a frame that ran past its stated length, or stated a length above `maxFrameLength`. The argument is the raw bytes |
+| `length_error` | A frame whose stated length is too short for its frame type. The argument is the raw bytes so far |
 | `partial_frame_timeout` | A frame that stopped arriving part-way. The argument is the raw bytes |
 | `sync_lost` | `{discarded}`: that many bytes have arrived with no valid frame among them. Once per episode |
 | `sync_restored` | The first valid frame after a `sync_lost`. No argument |
@@ -306,7 +307,13 @@ byte, a truncated frame or line noise. It gets back in step by itself:
   frame cut short, costs nothing beyond itself.
 - **A valid frame is never re-read.** Bytes are only read again after a rejection, so a `0x7E`
   inside a good payload stays data.
-- **Nothing is delivered without a matching checksum**, read again or not.
+- **A frame has to pass every check to be delivered**, read again or not: a length no longer than
+  `maxFrameLength`, a length long enough for its frame type, and a matching checksum. The length
+  checks are made as soon as the length and type bytes arrive, without waiting for the rest.
+- **A frame too short for its type is never decoded.** Each decoded frame type has a minimum
+  length, taken from the fixed fields of Digi's frame format; a shorter one is rejected with
+  `length_error`. A frame type the parser has no decoder for has no minimum and is emitted as
+  `unknown`.
 
 Three properties bound how long a false frame can hold things up:
 
