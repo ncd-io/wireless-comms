@@ -409,3 +409,77 @@ test('a reconnectMs too large for a timer is refused', () => {
 	assert.throws(() => new NcdTCP('127.0.0.1', 1, { reconnectMs: 2147483648 }), TypeError);
 	assert.strictEqual(new NcdTCP('127.0.0.1', 1, { reconnectMs: 2147483647 }).tcpReconnectTime, 2147483647);
 });
+
+// RC-034: an address is checked before every dial. A direct call fails clearly; the transport's
+// own retries never throw.
+const noAddress = (fn) => assert.throws(fn, (err) => err.code === 'ERR_NCD_NO_ADDRESS');
+
+test('setupClient() refuses a missing or unusable host or port', () => {
+	for(const host of [null, undefined, '', '   ', 42]){
+		const tcp = new NcdTCP(host, 2101, { inactivityTimeoutSec: 0 });
+		noAddress(() => tcp.setupClient());
+		assert.strictEqual(tcp.client, undefined, 'no socket for host ' + String(host));
+		assert.strictEqual(tcp.tout, null);
+	}
+	for(const port of [null, undefined, 0, -1, 65536, 70000, 1.5, 'abc', '']){
+		const tcp = new NcdTCP('10.0.0.1', port, { inactivityTimeoutSec: 0 });
+		noAddress(() => tcp.setupClient());
+		assert.strictEqual(tcp.client, undefined, 'no socket for port ' + String(port));
+	}
+});
+
+test('setupClient() accepts a port given as a numeric string', async (t) => {
+	const srv = await server();
+	t.after(() => srv.stop());
+	const tcp = new NcdTCP('127.0.0.1', String(srv.port), { inactivityTimeoutSec: 0 });
+	t.after(() => tcp.close());
+	const ready = next(tcp, 'ready');
+	tcp.setupClient();
+	await ready;
+	assert.strictEqual(tcp._available, true);
+});
+
+test('a refused setupClient() leaves the link that is up alone', async (t) => {
+	quiet(t);
+	const { tcp } = await connected(t);
+	const client = tcp.client;
+	tcp.host = null;
+	noAddress(() => tcp.setupClient());
+	assert.strictEqual(tcp.client, client);
+	assert.strictEqual(client.destroyed, false);
+	assert.strictEqual(tcp._available, true);
+});
+
+test('reconnect() with no address does not throw from the retry timer, and goes idle', (t) => {
+	quiet(t);
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const tcp = new NcdTCP(null, null, { inactivityTimeoutSec: 0 });
+	tcp.reconnect();
+	t.mock.timers.tick(5000);
+	assert.strictEqual(tcp.client, undefined, 'nothing was dialled');
+	assert.strictEqual(tcp.tout, null, 'and no further retry is pending');
+	t.mock.timers.tick(60000);
+	assert.strictEqual(tcp.client, undefined);
+
+	// Once an address is set, reconnect() dials.
+	tcp.host = '127.0.0.1';
+	tcp.port = 1;
+	var dials = 0;
+	tcp.setupClient = () => { dials++; };
+	tcp.reconnect();
+	t.mock.timers.tick(5000);
+	assert.strictEqual(dials, 1);
+});
+
+test('an address cleared while the link is up: the next drop does not throw, the transport goes idle', async (t) => {
+	quiet(t);
+	const { srv, tcp, socket, events } = await connected(t);
+	tcp.port = null;
+	const closed = next(tcp, 'closed_comms');
+	socket.end();
+	await closed;
+	await wait(150);
+	assert.strictEqual(srv.sockets.length, 1);
+	assert.strictEqual(tcp.tout, null);
+	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+});

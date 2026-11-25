@@ -370,3 +370,47 @@ test('a reconnectMs too large for a timer is refused', () => {
 	assert.throws(() => new NcdSerial('/dev/ttyFAKE', 115200, { reconnectMs: 2147483648 }), TypeError);
 	assert.strictEqual(new NcdSerial('/dev/ttyFAKE', 115200, { reconnectMs: 2147483647 }).serialReconnectTime, 2147483647);
 });
+
+// RC-034, serial side.
+const noAddress = (fn) => assert.throws(fn, (err) => err.code === 'ERR_NCD_NO_ADDRESS');
+
+test('setupSerial() refuses a missing path or a baud rate that is not a number', () => {
+	for(const path of [null, undefined, '', '  ', 7]){
+		noAddress(() => new NcdSerial(path, 115200).setupSerial());
+	}
+	for(const baud of [null, undefined, 0, -9600, NaN, '115200', 'fast']){
+		noAddress(() => new NcdSerial('/dev/ttyFAKE', baud).setupSerial());
+	}
+	assert.strictEqual(FakeSerialPort.instances.length, 0, 'no port object was created');
+});
+
+test('a refused setupSerial() leaves the port that is open alone', async () => {
+	const { serial, port } = await opened();
+	serial.port = '';
+	noAddress(() => serial.setupSerial());
+	assert.strictEqual(serial.serial, port);
+	assert.strictEqual(port.isOpen, true);
+	assert.strictEqual(serial._available, true);
+});
+
+test('reconnect() with no path does not throw from the retry timer, and goes idle', (t) => {
+	quiet(t);
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const serial = new NcdSerial(undefined, 115200);
+	serial.reconnect();
+	t.mock.timers.tick(5000);
+	assert.strictEqual(FakeSerialPort.instances.length, 0);
+	assert.strictEqual(serial.tout, null);
+});
+
+test('a path cleared while the port is open: a drop does not throw, the transport goes idle', async (t) => {
+	quiet(t);
+	const { serial, events, port } = await opened();
+	serial.port = undefined;
+	port.simulateDrop();
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 1, 'no reopen was attempted');
+	assert.strictEqual(serial._available, false);
+	assert.strictEqual(serial.tout, null);
+	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+});

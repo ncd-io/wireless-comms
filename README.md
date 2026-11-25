@@ -77,11 +77,18 @@ seconds; the interval between probes and their number are the operating system's
 1000 does not mean "use the system default": measured on Linux with Node 24, `0` gave a first probe
 after about 60 seconds, where the system default was 7200. A delay of 4000 gave about 4 seconds.
 
-**Address.** `host` and `port` are plain properties and may be assigned after construction, before
-`setupClient()` is called. `setupClient()` throws if `port` is missing or out of range, and
-`setupSerial()` throws if the path is missing or the baud rate is not a number. Once a link has
-been opened that throw would come from the retry timer, where nothing can catch it, so set a valid
-address before the first `setup` call and do not clear it afterwards.
+**Address.** `host` and `port` on an `NcdTCP`, and `port` (the path) and `baudRate` on an
+`NcdSerial`, are plain properties and may be assigned after construction, before the link is opened.
+They are checked before every attempt to open:
+
+- TCP needs a non-empty `host` and a `port` that is a whole number from 1 to 65535 (a numeric string
+  is accepted). A missing host is refused; it is never taken to mean localhost.
+- Serial needs a non-empty path and a `baudRate` that is a number above 0.
+
+`setupClient()` and `setupSerial()` throw an `Error` whose `code` is `ERR_NCD_NO_ADDRESS` when the
+check fails, and leave a link that is already up untouched. The transport's own retries never throw:
+with no usable address a retry logs the problem, does not open anything, and the transport goes
+idle. Set the address and call `setupClient()`, `setupSerial()` or `reconnect()` to start it again.
 
 ## Using a transport
 
