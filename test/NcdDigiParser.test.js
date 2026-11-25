@@ -665,3 +665,28 @@ test('every notice is a protocol_comms_notice object with its kind, and the old 
 	assert.deepStrictEqual(Object.keys(lost), ['notice', 'discarded']);
 	assert.deepStrictEqual(seen.find((n) => n.notice == 'framing_restored'), { notice: 'framing_restored' });
 });
+
+// RC-011: at_command() took an `expected` count that resolved on the first response anyway. It is
+// removed. A command answered several times under one frame id resolves with the first response.
+test('a command answered several times resolves with the first response; the rest are on digi_frame', async () => {
+	const { transport, digi, frames } = setup();
+	const reply = digi.send.at_command('ND');
+	const answer = (n) => apiFrame(0x88, [1, 0x4e, 0x44, 0, n]);
+	transport.receive(answer(1));
+	const res = await reply;
+	assert.strictEqual(res.type, 'at_command_response');
+	assert.deepStrictEqual(res.data, [1]);
+	transport.receive(answer(2));
+	transport.receive(answer(3));
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [1, 2, 3]);
+	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0, 'no listener left for that id');
+});
+
+test('a fourth argument to at_command() is ignored', async () => {
+	const { transport, digi } = setup();
+	const reply = digi.send.at_command('ND', undefined, false, 3);
+	transport.receive(apiFrame(0x88, [1, 0x4e, 0x44, 0, 7]));
+	const res = await reply;
+	assert.strictEqual(Array.isArray(res), false, 'one frame, not an array of frames');
+	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0);
+});

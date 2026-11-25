@@ -243,6 +243,11 @@ modem.send.explicit_addressing_command(mac, source, destination, cluster, profil
 
 `mac` is an array of 8 bytes. A payload is an array of bytes or a `Buffer`.
 
+**One request, one response.** Each call resolves with the first response that carries its frame
+ID. A command the network answers more than once, such as network discovery (`ND`), resolves with
+the first answer; the others are not collected, and arrive on `digi_frame` as
+`at_command_response` frames.
+
 **Timeouts.** A request that gets no response rejects after a timeout. There are two defaults, both
 properties of the parser and both 5000 milliseconds:
 
