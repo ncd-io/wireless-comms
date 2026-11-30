@@ -746,3 +746,44 @@ test('setupClient() on a link that is up reads as down until the replacement con
 	assert.strictEqual(errors[0], 'ECONNREFUSED');
 	tcp.port = srv.port;
 });
+
+// The library logs nothing itself: what it has to say goes out as events, for the consumer to log.
+test('a retry or a drop with no usable address reports transport_error and goes idle', async (t) => {
+	const idle = new NcdTCP(null, null, { inactivityTimeoutSec: 0, reconnectMs: 20 });
+	const codes = [];
+	idle.on('transport_error', (err) => codes.push(err.code));
+	idle.reconnect();
+	await wait(80);
+	assert.deepStrictEqual(codes, ['ERR_NCD_NO_ADDRESS'], 'once, not on a loop');
+
+	const { tcp, socket } = await connected(t);
+	const events = [];
+	tcp.on('closed_comms', () => events.push('closed_comms'));
+	tcp.on('transport_error', (err) => events.push(err.code));
+	tcp.port = null;
+	socket.end();
+	await wait(120);
+	assert.deepStrictEqual(events, ['closed_comms', 'ERR_NCD_NO_ADDRESS']);
+});
+
+test('the TCP transport writes nothing to console.log', async (t) => {
+	const lines = [];
+	const log = console.log;
+	console.log = (...args) => lines.push(args);
+	t.after(() => { console.log = log; });
+	const srv = await server();
+	t.after(() => srv.stop());
+	const tcp = new NcdTCP('127.0.0.1', 1, { inactivityTimeoutSec: 0.03, reconnectMs: 10 });
+	t.after(() => tcp.close());
+	tcp.on('transport_error', () => {});
+	const failed = next(tcp, 'transport_error');
+	tcp.setupClient();
+	await failed;
+	var ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', srv.port);
+	await ready;
+	await next(tcp, 'ready', 500); // the inactivity timeout re-dialled
+	srv.sockets.forEach((s) => s.destroy());
+	await next(tcp, 'closed_comms');
+	assert.deepStrictEqual(lines, []);
+});

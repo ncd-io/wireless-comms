@@ -99,8 +99,9 @@ if(!support.ok){
 }
 ```
 
-Without this, the first two failures only show as a line in the log every `reconnectMs` while the
-transport retries, and the third as a failure to load `NcdSerial`.
+Without this, a missing device and a permission problem only show as a `transport_error` every
+`reconnectMs` while the transport retries, and a module that will not load as a failure to load
+`NcdSerial`.
 
 **Limits.**
 
@@ -153,8 +154,8 @@ They are checked before every attempt to open:
 
 `setupClient()` and `setupSerial()` throw an `Error` whose `code` is `ERR_NCD_NO_ADDRESS` when the
 check fails, and leave a link that is already up untouched. The transport's own retries never throw:
-with no usable address a retry logs the problem, does not open anything, and the transport goes
-idle. Set the address and call `setupClient()`, `setupSerial()` or `reconnect()` to start it again.
+with no usable address a retry emits `transport_error` with the same `ERR_NCD_NO_ADDRESS` error,
+once, does not open anything, and the transport goes idle. Set the address and call `setupClient()`, `setupSerial()` or `reconnect()` to start it again.
 
 ## Using a transport
 
@@ -216,8 +217,11 @@ transport.on('closed_comms', () => showStatus('gateway link lost'));
 transport.on('ready', () => showStatus('gateway link up'));
 ```
 
-There is no `error` event and no `once()`. Every error is also written with `console.log`, as are
-a few diagnostics.
+There is no `error` event and no `once()`.
+
+**The library writes nothing to the console.** Everything it has to report goes out as an event
+(`transport_error`, `closed_comms`, `protocol_comms_notice`) or as a rejected promise. A consumer
+that wants a log listens and writes its own; one that does not listen sees nothing.
 
 A `data` listener that throws does not cost the rest of the chunk it was in: every byte is still
 delivered, and the first error is thrown once the chunk is done. The same holds for a listener on
@@ -426,8 +430,9 @@ modem.on('protocol_comms_notice', (n) => log.debug('wireless-comms', n));
 
 **`framing_lost` is the one worth showing.** It means bytes are arriving and none of them make a
 frame. The usual causes are a wrong baud rate, a modem that is not in API mode 1, or the wrong
-device on the port. It is sent once, with one log line, and the per-frame log lines stop until a
-valid frame arrives. One corrupt frame does not reach the threshold. It says nothing about a link
+device on the port. It is sent once per episode; the per-frame notices keep coming, so a listener
+that logs every notice may want to skip those between `framing_lost` and `framing_restored`. One
+corrupt frame does not reach the threshold. It says nothing about a link
 that is silent: with a wrong baud rate and no traffic, the sign is a request that times out.
 
 ```js

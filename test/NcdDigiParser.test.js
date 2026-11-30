@@ -796,3 +796,24 @@ test("the parser's internal events are not on its public emitter", async () => {
 	assert.deepStrictEqual(seen, []);
 	assert.strictEqual(transport._emitter.listenerCount('data'), 0, 'close() still detaches');
 });
+
+// The library logs nothing itself: what it has to say goes out as events, for the consumer to log.
+test('the parser writes nothing to console.log', async (t) => {
+	const lines = [];
+	const log = console.log;
+	console.log = (...args) => lines.push(args);
+	t.after(() => { console.log = log; });
+	const { transport, digi } = setup();
+	const notices = [];
+	digi.on('protocol_comms_notice', (n) => notices.push(n.notice));
+	const bad = apiFrame(0x8a, [0x00]);
+	bad[bad.length - 1] ^= 0xff;
+	transport.receive(bad);
+	transport.receive(noise(3000, 7));
+	transport.available = false;
+	await assert.rejects(digi.send.at_command('SL'));
+	digi.close();
+	assert.ok(notices.includes('checksum_mismatch'));
+	assert.ok(notices.includes('framing_lost'));
+	assert.deepStrictEqual(lines, []);
+});

@@ -49,7 +49,8 @@ function server(){
 	});
 }
 
-// Silences console.log for the length of a test; the transports log every error.
+// Silences console.log for the length of a test. The library itself no longer logs; this is kept
+// for tests written when it did.
 function quiet(t){
 	var log = console.log;
 	console.log = () => {};

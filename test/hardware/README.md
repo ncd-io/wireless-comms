@@ -77,7 +77,7 @@ Addresses, firmware and signal values are the modem's own and will differ elsewh
 | H | A device that does not exist | `transport_error` per attempt with a message and no code; no `closed_comms` |
 | I | No address on serial and TCP; a fourth argument to `NcdTCP` | `ERR_NCD_NO_ADDRESS`, `ERR_NCD_NO_ADDRESS`, `TypeError` |
 | G | The port at 9600 baud, 30 s | Opens; the AT command times out. `framing_lost` appears only if the modem or sensors send during the window; with a silent link there are no notices |
-| Z | Back at 115200 | `OK` |
+| Z | Back at 115200 | `OK`, and `library log lines suppressed in this run: 0`: the library writes nothing to the console |
 
 There is no section E.
 

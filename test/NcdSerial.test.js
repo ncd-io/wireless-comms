@@ -614,3 +614,51 @@ test('a close this transport did not ask for is a drop, even with no error', asy
 	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
 	serial.close();
 });
+
+// The library logs nothing itself: what it has to say goes out as events, for the consumer to log.
+test('a retry or a drop with no usable path reports transport_error and goes idle', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const idle = new NcdSerial(undefined, 115200);
+	const codes = [];
+	idle.on('transport_error', (err) => codes.push(err.code));
+	idle.reconnect();
+	t.mock.timers.tick(5000);
+	assert.deepStrictEqual(codes, ['ERR_NCD_NO_ADDRESS']);
+	t.mock.timers.tick(60000);
+	assert.deepStrictEqual(codes, ['ERR_NCD_NO_ADDRESS'], 'once, not on a loop');
+	t.mock.timers.reset();
+
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = [];
+	serial.on('closed_comms', () => events.push('closed_comms'));
+	serial.on('transport_error', (err) => events.push(err.code || err.message));
+	const ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	serial.port = undefined;
+	FakeSerialPort.last().simulateDrop();
+	await tick();
+	assert.deepStrictEqual(events, ['Port disconnected', 'closed_comms', 'ERR_NCD_NO_ADDRESS']);
+});
+
+test('the serial transport writes nothing to console.log', async (t) => {
+	const lines = [];
+	const log = console.log;
+	console.log = (...args) => lines.push(args);
+	t.after(() => { console.log = log; });
+	FakeSerialPort.failOpen = 'Error Resource temporarily unavailable Cannot lock port';
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200, { reconnectMs: 10 });
+	serial.on('transport_error', () => {});
+	serial.setupSerial();
+	await tick();
+	FakeSerialPort.failOpen = false;
+	const ready = next(serial, 'ready');
+	serial.retarget('/dev/ttyFAKE', 115200);
+	await ready;
+	FakeSerialPort.last().simulateDrop();
+	await tick();
+	FakeSerialPort.last().emit('error', new Error('port error'));
+	serial.close();
+	await tick();
+	assert.deepStrictEqual(lines, []);
+});
