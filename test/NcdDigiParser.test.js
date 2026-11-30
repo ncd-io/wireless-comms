@@ -690,3 +690,84 @@ test('a fourth argument to at_command() is ignored', async () => {
 	assert.strictEqual(Array.isArray(res), false, 'one frame, not an array of frames');
 	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0);
 });
+
+// Every send method takes its payload and address as an array, a Buffer or a typed array.
+test('at_command and remote_at_command accept a Buffer or typed array parameter', () => {
+	const { transport, digi } = setup();
+	sent(digi.send.at_command('ID', Buffer.from([0x7f, 0xff])));
+	sent(digi.send.at_command('ID', Uint8Array.from([0x7f, 0xff])));
+	sent(digi.send.at_command('ID', 0x7f));
+	sent(digi.send.remote_at_command(Buffer.from(MAC), 'ID', Buffer.from([0x7f, 0xff])));
+	assert.deepStrictEqual(transport.written[0], apiFrame(0x08, [1, 0x49, 0x44, 0x7f, 0xff]));
+	assert.deepStrictEqual(transport.written[1], apiFrame(0x08, [2, 0x49, 0x44, 0x7f, 0xff]));
+	assert.deepStrictEqual(transport.written[2], apiFrame(0x08, [3, 0x49, 0x44, 0x7f]));
+	assert.deepStrictEqual(transport.written[3], apiFrame(0x17, [4, ...MAC, 0xff, 0xfe, 0x00, 0x49, 0x44, 0x7f, 0xff]));
+});
+
+test('explicit_addressing_command accepts a Buffer payload and address', () => {
+	const { transport, digi } = setup();
+	sent(digi.send.explicit_addressing_command(MAC, 0xe8, 0xe8, [0x00, 0x14], [0xc1, 0x05], [0xaa, 0xbb]));
+	sent(digi.send.explicit_addressing_command(Buffer.from(MAC), 0xe8, 0xe8, [0x00, 0x14], [0xc1, 0x05], Buffer.from([0xaa, 0xbb])));
+	const rest = [...MAC, 0xff, 0xfe, 0xe8, 0xe8, 0x00, 0x14, 0xc1, 0x05, 0x00, 0xc0, 0xaa, 0xbb];
+	assert.deepStrictEqual(transport.written[0], apiFrame(0x11, [1, ...rest]));
+	assert.deepStrictEqual(transport.written[1], apiFrame(0x11, [2, ...rest]));
+});
+
+// The remote AT command response has the shape of the local one.
+test('a remote AT command response has hasError, and data false when there is none', () => {
+	const { transport, frames } = setup();
+	transport.receive(apiFrame(0x97, [1, ...MAC, 0xff, 0xfe, 0x49, 0x44, 0x00, 0x7f, 0xff]));
+	transport.receive(apiFrame(0x97, [2, ...MAC, 0xff, 0xfe, 0x49, 0x44, 0x00]));
+	transport.receive(apiFrame(0x97, [3, ...MAC, 0xff, 0xfe, 0x49, 0x44, 0x04]));
+	assert.deepStrictEqual(frames[0].data, [0x7f, 0xff]);
+	assert.strictEqual(frames[0].hasError, false);
+	assert.strictEqual(frames[1].data, false);
+	assert.strictEqual(frames[1].hasError, false);
+	assert.strictEqual(frames[2].status, 'Tx Failure');
+	assert.strictEqual(frames[2].hasError, true);
+	assert.strictEqual(frames[2].data, false);
+});
+
+test('route information spells ack_timeouts correctly', () => {
+	const { transport, frames } = setup();
+	const body = new Array(41).fill(0);
+	body[6] = 3;
+	transport.receive(apiFrame(0x8d, body));
+	assert.strictEqual(frames[0].ack_timeouts, 3);
+	assert.ok(!('ack_timouts' in frames[0]));
+});
+
+test('removeListener() detaches a parser listener', () => {
+	const { transport, digi } = setup();
+	var seen = 0;
+	const fn = () => seen++;
+	digi.on('digi_frame', fn);
+	transport.receive(apiFrame(0x8a, [0x00]));
+	digi.removeListener('digi_frame', fn);
+	transport.receive(apiFrame(0x8a, [0x00]));
+	assert.strictEqual(seen, 1);
+});
+
+test('a setting refuses a value that cannot work, and keeps the one it had', () => {
+	const { digi } = setup();
+	for(const bad of [0, -1, '5000', NaN, Infinity, null, undefined, 2147483648]){
+		assert.throws(() => { digi.localTimeoutMs = bad; }, TypeError, 'localTimeoutMs ' + String(bad));
+		assert.throws(() => { digi.remoteTimeoutMs = bad; }, TypeError, 'remoteTimeoutMs ' + String(bad));
+	}
+	for(const bad of [-1, 1.5, '1024', NaN, 65536]){
+		assert.throws(() => { digi.maxFrameLength = bad; }, TypeError, 'maxFrameLength ' + String(bad));
+	}
+	for(const bad of [-1, 1.5, '1024', NaN]){
+		assert.throws(() => { digi.framingLostAfterBytes = bad; }, TypeError, 'framingLostAfterBytes ' + String(bad));
+	}
+	for(const bad of [-1, '1000', NaN, 2147483648]){
+		assert.throws(() => { digi.partialFrameTimeoutMs = bad; }, TypeError, 'partialFrameTimeoutMs ' + String(bad));
+	}
+	assert.strictEqual(digi.localTimeoutMs, 50);
+	assert.strictEqual(digi.maxFrameLength, 1024);
+	// 0 turns these three off.
+	digi.maxFrameLength = 0;
+	digi.framingLostAfterBytes = 0;
+	digi.partialFrameTimeoutMs = 0;
+	assert.strictEqual(digi.partialFrameTimeoutMs, 0);
+});

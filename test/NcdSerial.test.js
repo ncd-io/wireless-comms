@@ -488,3 +488,15 @@ test('no transport_error from a port that close() caught while opening', async (
 	await tick();
 	assert.strictEqual(failures, 0);
 });
+
+test('available says whether the link is up, and cannot be assigned', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	assert.strictEqual(serial.available, false);
+	const ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	assert.strictEqual(serial.available, true);
+	assert.throws(() => { serial.available = false; }, TypeError);
+	await new Promise((done) => serial.close(done));
+	assert.strictEqual(serial.available, false);
+});

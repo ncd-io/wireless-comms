@@ -239,7 +239,8 @@ retry is already pending. After a drop serial makes one attempt at once and then
 - On a closed link nothing is queued. `write()` returns `false`, and `cb` is called on the next
   tick with an `Error` whose `code` is `ERR_NCD_NOT_CONNECTED`.
 
-**Is the link up?** `_available` is `true` while it is. Do not track this from `closed_comms`
+**Is the link up?** `transport.available` is `true` while it is. It is read-only. (`_available`
+is the field behind it; older code reads and writes that, and it still works.) Do not track this from `closed_comms`
 alone: `reconnect()` and the TCP inactivity timeout take the link down for `reconnectMs` without
 emitting it, and writes fail in that gap. `ready` marks the end of every gap.
 
@@ -267,7 +268,8 @@ modem.send.transmit_request(mac, payloadBytes, options);
 modem.send.explicit_addressing_command(mac, source, destination, cluster, profile, payloadBytes, options);
 ```
 
-`mac` is an array of 8 bytes. A payload is an array of bytes or a `Buffer`.
+`mac`, a payload and an AT parameter can each be an array of bytes, a `Buffer` or a typed array.
+A payload or parameter can also be a single byte, as a number.
 
 **One request, one response.** Each call resolves with the first response that carries its frame
 ID. A command the network answers more than once, such as network discovery (`ND`), resolves with
@@ -282,6 +284,9 @@ properties of the parser and both 5000 milliseconds:
 | `modem.localTimeoutMs` | `at_command`, which the modem answers itself |
 | `modem.remoteTimeoutMs` | `remote_at_command`, `transmit_request` and `explicit_addressing_command`, which go over the air |
 
+Each must be a number above 0 and at most 2147483647. Assigning anything else throws a `TypeError`
+and leaves the old value in place.
+
 `send.withTimeout(ms)` sets the timeout for one call, whichever kind it is:
 
 ```js
@@ -293,8 +298,12 @@ It returns a view of `send` that carries the value. `send` itself, the defaults 
 in flight are not affected. The value must be above 0 and at most 2147483647.
 
 The promise resolves with the decoded response frame: `at_command_response`,
-`remote_command_response` or `transmit_status`. A `transmit_status` has `hasError`, `true` when the
-delivery status is not 0.
+`remote_command_response` or `transmit_status`. All three have `hasError`:
+
+| Frame | `hasError` is `true` when | `data` |
+|---|---|---|
+| `at_command_response`, `remote_command_response` | The command status is not `OK` | The bytes returned, or `false` when there are none |
+| `transmit_status` | The delivery status is not 0 | None |
 
 The promise rejects with a plain object, not an `Error`:
 
@@ -317,6 +326,8 @@ modem.on('receive_packet', (frame) => { /* frame.mac, frame.data */ });
 | `unknown` | A frame type with no decoder: `{frame_type, data}` with the raw bytes |
 | `digi_frame` | Every frame, whatever its type |
 | `protocol_comms_notice` | Input the parser did not accept, and the state of the incoming stream. One event for all of it; see below |
+
+`modem.on(event, fn)` attaches a listener and `modem.removeListener(event, fn)` detaches it.
 
 Responses to a request (`at_command_response`, `remote_command_response`, `transmit_status`) are
 **not** emitted under their type name. They resolve the promise `send` returned, and they appear on
@@ -349,6 +360,9 @@ Three properties bound how long a false frame can hold things up:
 | `maxFrameLength` | 1024 | The longest frame accepted, counted as the length field counts it (frame type through the last data byte). A frame that states more is rejected as soon as its length bytes arrive, as `frame_too_long` | No limit |
 | `partialFrameTimeoutMs` | 1000 | An unfinished frame with no byte arriving for this long is rejected, as `frame_timeout`. The wait is between one and two times the value | Waits forever |
 | `framingLostAfterBytes` | 1024 | Bytes discarded with no valid frame among them before the `framing_lost` notice | Never sent |
+
+Each is checked when it is assigned: a value that is not a number, is negative or is too large
+throws a `TypeError`. `maxFrameLength` and `framingLostAfterBytes` must be whole numbers.
 
 Raise `maxFrameLength` if a modem delivers longer frames. Raise `partialFrameTimeoutMs` if a TCP
 link can pause for more than a second in the middle of a frame: a real frame that pauses longer
@@ -421,7 +435,7 @@ on Node 24.
 ### Other test scripts
 
 Four more scripts are kept in the repository. `npm test` does not run them and they are not
-published with the package. Run them from the checkout, after `npm ci`.
+published with the package. Run them from the checkout, after `npm install`.
 
 | Script | Tests | How to use |
 |---|---|---|

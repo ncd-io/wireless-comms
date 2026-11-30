@@ -16,7 +16,7 @@ output with the expected values below.
 
 - **The port must be free.** Stop whatever holds it (on the test gateway, the `atrium` container
   and the pm2 `node-red` process) and start it again afterwards. Data is not collected meanwhile.
-- **Dependencies must be installed** in the checkout (`npm ci`), on the same processor
+- **Dependencies must be installed** in the checkout (`npm install`), on the same processor
   architecture it will run on.
 - **The modem is only read.** The scripts send AT queries, write no parameter and address no
   sensor. Two things do reach the air or the modem: `ND` is a network discovery broadcast, and

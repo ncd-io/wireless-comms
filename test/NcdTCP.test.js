@@ -529,3 +529,11 @@ test('an address cleared while the link is up: the next drop does not throw, the
 	assert.strictEqual(tcp.tout, null);
 	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
 });
+
+test('available says whether the link is up, and cannot be assigned', async (t) => {
+	const { tcp } = await connected(t);
+	assert.strictEqual(tcp.available, true);
+	assert.throws(() => { tcp.available = false; }, TypeError);
+	await new Promise((done) => tcp.close(done));
+	assert.strictEqual(tcp.available, false);
+});
