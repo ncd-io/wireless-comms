@@ -263,6 +263,8 @@ succeeded every time, so treat the callback as the safe form, not a requirement.
 ## Digi parser
 
 `new NcdDigiParser(transport)` attaches to a transport. `modem.close()` detaches it again.
+`modem.transport` is that transport, whichever kind it is. `modem.serial` is an older name for the
+same object and still works.
 
 ### Sending
 

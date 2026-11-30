@@ -771,3 +771,15 @@ test('a setting refuses a value that cannot work, and keeps the one it had', () 
 	digi.partialFrameTimeoutMs = 0;
 	assert.strictEqual(digi.partialFrameTimeoutMs, 0);
 });
+
+test('transport is the transport the parser was given, and serial is the same object', () => {
+	const { transport, digi } = setup();
+	assert.strictEqual(digi.transport, transport);
+	assert.strictEqual(digi.serial, transport);
+	const other = fakeTransport();
+	digi.serial = other;
+	assert.strictEqual(digi.transport, other);
+	sent(digi.send.at_command('SL'));
+	assert.strictEqual(other.written.length, 1);
+	assert.strictEqual(transport.written.length, 0);
+});
