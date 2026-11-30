@@ -125,7 +125,8 @@ The constructors do no I/O. Call `setupSerial()` on an `NcdSerial`, or `setupCli
 | Option | Transport | Default | Meaning |
 |---|---|---|---|
 | `reconnectMs` | both | `5000` | Milliseconds to wait before a retry. Above 0, at most 2147483647 |
-| `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and reopened. `0` or `false` turns this off |
+| `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and reopened. `0` or `false` turns this off. At most 2147483 |
+| `connectTimeoutMs` | `NcdTCP` | `5000` | Milliseconds a dial may take before it is given up and reported as `transport_error`. `0` leaves it to the operating system, which can take minutes |
 | `keepAlive` | `NcdTCP` | `true` | Whether TCP keepalive is on |
 | `keepAliveInitialDelayMs` | `NcdTCP` | `0` | Idle milliseconds before the first keepalive probe. See below |
 
@@ -181,7 +182,7 @@ always carry an error: a TCP peer that closes its end cleanly produces `closed_c
 
 | Transport | What the error carries | Examples |
 |---|---|---|
-| TCP | A `code` to branch on, and a message | `ECONNREFUSED`, `EHOSTUNREACH`, `ETIMEDOUT` |
+| TCP | A `code` to branch on, and a message | `ECONNREFUSED`, `EHOSTUNREACH`, and `ERR_NCD_CONNECT_TIMEOUT` when a dial got no answer within `connectTimeoutMs` |
 | Serial | A message, and a `code` in one case: `ERR_NCD_PORT_BUSY`. Otherwise `err.code` is `undefined` | `Error: No such file or directory, cannot open /dev/ttyNOPE`, `Error Resource temporarily unavailable Cannot lock port` |
 
 The serial message is the operating system's text and varies by platform, so it is for display and
@@ -204,7 +205,9 @@ without taking the lock (`screen`, `cat`) is not detected, and both then read th
 on Windows a held port reports "Access denied", the same as a permission problem, so no code is
 set there.
 
-During an outage `transport_error` repeats every `reconnectMs`. It is not emitted for errors caused
+During an outage `transport_error` repeats every `reconnectMs`. For a TCP host that answers
+nothing at all, each attempt takes `connectTimeoutMs` to fail first, so with the defaults the error
+comes every 10 seconds. It is not emitted for errors caused
 by a `close()`, and listening for it is optional: with no listener nothing is thrown.
 
 ```js
@@ -215,6 +218,10 @@ transport.on('ready', () => showStatus('gateway link up'));
 
 There is no `error` event and no `once()`. Every error is also written with `console.log`, as are
 a few diagnostics.
+
+A `data` listener that throws does not cost the rest of the chunk it was in: every byte is still
+delivered, and the first error is thrown once the chunk is done. The same holds for a listener on
+a parser event, since the parser runs inside the transport's `data` event.
 
 **The transport owns reconnection.** After an unexpected drop, or a first attempt that fails, it
 retries until the link is up. A consumer does not need to call anything to recover, and a
@@ -245,8 +252,9 @@ alone: `reconnect()` and the TCP inactivity timeout take the link down for `reco
 emitting it, and writes fail in that gap. `ready` marks the end of every gap.
 
 **Reopening after `close()`.** Wait for the `close(cb)` callback before calling `setupSerial()`
-again. A serial port reopened while the old one is still closing fails with a lock error and comes
-up one `reconnectMs` later.
+again. A serial port reopened while the old one is still closing can fail with a lock error and
+come up one `reconnectMs` later. On the Linux gateway this was tested on, reopening at once
+succeeded every time, so treat the callback as the safe form, not a requirement.
 
 **Listing ports.** `NcdSerial.list()` reports what `serialport` reports. On Linux that needs
 `udevadm` on the system, and it lists only ports with common names (`ttyS`, `ttyUSB`, `ttyACM`,
@@ -430,7 +438,8 @@ npm test
 
 The tests need no hardware: the serial transport is tested against a stand-in for `serialport`, the
 TCP transport against loopback sockets. They are written for Node 20 and later and have been run
-on Node 24.
+on Node 24. The library itself supports Node 16.9 and later; on Node 16 the hardware and fuzz
+scripts below run, and the unit tests do not.
 
 ### Other test scripts
 

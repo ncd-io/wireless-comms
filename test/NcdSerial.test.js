@@ -500,3 +500,15 @@ test('available says whether the link is up, and cannot be assigned', async () =
 	await new Promise((done) => serial.close(done));
 	assert.strictEqual(serial.available, false);
 });
+
+test('a listener that throws does not cost the rest of the received chunk', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	const seen = [];
+	serial.on('data', (b) => { seen.push(b); if(b == 1) throw new Error('listener failed'); });
+	assert.throws(() => FakeSerialPort.last().simulateData([1, 2, 3]), /listener failed/);
+	assert.deepStrictEqual(seen, [1, 2, 3]);
+	serial.close();
+});

@@ -537,3 +537,77 @@ test('available says whether the link is up, and cannot be assigned', async (t) 
 	await new Promise((done) => tcp.close(done));
 	assert.strictEqual(tcp.available, false);
 });
+
+test('a listener that throws does not cost the rest of the received chunk', async (t) => {
+	const { tcp } = await connected(t);
+	const seen = [];
+	tcp.on('data', (b) => { seen.push(b); if(b == 1) throw new Error('listener failed'); });
+	assert.throws(() => tcp.client.emit('data', Buffer.from([1, 2, 3])), /listener failed/);
+	assert.deepStrictEqual(seen, [1, 2, 3]);
+});
+
+test('a dial that gets no answer is given up after connectTimeoutMs and retried', async (t) => {
+	quiet(t);
+	// A socket whose connect() does nothing stands in for a host that answers nothing.
+	const net = require('net');
+	const dials = [];
+	t.mock.method(net.Socket.prototype, 'connect', function(){ dials.push(this); return this; });
+	const tcp = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0, connectTimeoutMs: 40, reconnectMs: 40 });
+	t.after(() => tcp.close());
+	const errors = [];
+	var drops = 0;
+	tcp.on('transport_error', (err) => errors.push(err));
+	tcp.on('closed_comms', () => drops++);
+	tcp.setupClient();
+	await wait(20);
+	assert.strictEqual(errors.length, 0, 'not before the timeout');
+	await wait(50);
+	assert.strictEqual(errors.length, 1);
+	assert.strictEqual(errors[0].code, 'ERR_NCD_CONNECT_TIMEOUT');
+	assert.match(errors[0].message, /10\.0\.0\.25:2101 within 40 ms/);
+	assert.strictEqual(dials[0].destroyed, true);
+	await wait(60);
+	assert.strictEqual(dials.length, 2, 'a second dial after reconnectMs');
+	assert.strictEqual(drops, 0);
+	assert.strictEqual(tcp.available, false);
+});
+
+test('connectTimeoutMs 0 leaves a slow dial to the operating system, and close() cancels the timeout', async (t) => {
+	quiet(t);
+	const net = require('net');
+	t.mock.method(net.Socket.prototype, 'connect', function(){ return this; });
+	const off = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0, connectTimeoutMs: 0 });
+	const on = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0, connectTimeoutMs: 30 });
+	var errors = 0;
+	off.on('transport_error', () => errors++);
+	on.on('transport_error', () => errors++);
+	off.setupClient();
+	on.setupClient();
+	on.close();
+	await wait(80);
+	assert.strictEqual(errors, 0);
+	off.close();
+});
+
+test('a connect that succeeds in time is not reported', async (t) => {
+	const srv = await server();
+	t.after(() => srv.stop());
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0, connectTimeoutMs: 40 });
+	t.after(() => tcp.close());
+	var errors = 0;
+	tcp.on('transport_error', () => errors++);
+	const ready = next(tcp, 'ready');
+	tcp.setupClient();
+	await ready;
+	await wait(80);
+	assert.strictEqual(errors, 0);
+	assert.strictEqual(tcp.available, true);
+});
+
+test('inactivityTimeoutSec and connectTimeoutMs refuse a value no timer can take', () => {
+	assert.throws(() => new NcdTCP('h', 1, { inactivityTimeoutSec: 2147484 }), TypeError);
+	assert.throws(() => new NcdTCP('h', 1, { inactivityTimeoutSec: 1e18 }), TypeError);
+	assert.throws(() => new NcdTCP('h', 1, { connectTimeoutMs: 2147483648 }), TypeError);
+	assert.throws(() => new NcdTCP('h', 1, { connectTimeoutMs: -1 }), TypeError);
+	new NcdTCP('h', 1, { inactivityTimeoutSec: 2147483, connectTimeoutMs: 0 });
+});
