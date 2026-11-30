@@ -231,7 +231,7 @@ retry is already pending. After a drop serial makes one attempt at once and then
 
 | Call | Effect |
 |---|---|
-| `setupSerial()`, `setupClient()` | Opens the link. Called on a transport that already has one, replaces it |
+| `setupSerial()`, `setupClient()` | Opens the link. Called on a transport that already has one, replaces it: the link reads as down, and writes are refused, until `ready` |
 | `write(bytes, cb)` | Sends an array of bytes or a `Buffer`. See below |
 | `retarget(...)` | Points the transport at another address and opens it at once. See below |
 | `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, or was never opened, makes sure one attempt is pending. Does not emit `closed_comms` |

@@ -706,3 +706,26 @@ test('a parser stays attached across retarget()', async (t) => {
 	assert.strictEqual(reply.status, 'OK');
 	assert.deepStrictEqual(reply.data, [0x42]);
 });
+
+test('setupClient() on a link that is up reads as down until the replacement connects', async (t) => {
+	quiet(t);
+	const { srv, tcp, events } = await connected(t);
+	var ready = next(tcp, 'ready');
+	tcp.setupClient();
+	assert.strictEqual(tcp.available, false);
+	assert.strictEqual(tcp.write([1]), false, 'a write in the gap is refused');
+	await ready;
+	assert.strictEqual(tcp.available, true);
+	// A replacement that cannot connect was never up, so it is not a drop.
+	const errors = [];
+	tcp.on('transport_error', (err) => errors.push(err.code));
+	const failed = next(tcp, 'transport_error');
+	tcp.port = 1;
+	tcp.setupClient();
+	await failed;
+	await wait(20);
+	assert.strictEqual(tcp.available, false);
+	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.strictEqual(errors[0], 'ECONNREFUSED');
+	tcp.port = srv.port;
+});

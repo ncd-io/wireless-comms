@@ -577,3 +577,17 @@ test('retarget() opens a closed transport, cancels a pending retry and takes rec
 	assert.strictEqual(serial.serialReconnectTime, 75);
 	serial.close();
 });
+
+test('setupSerial() on a port that is open reads as down until the replacement opens', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	var ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	ready = next(serial, 'ready');
+	serial.setupSerial();
+	assert.strictEqual(serial.available, false);
+	assert.strictEqual(serial.write([1]), false, 'a write in the gap is refused');
+	await ready;
+	assert.strictEqual(serial.available, true);
+	serial.close();
+});
