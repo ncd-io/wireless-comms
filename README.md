@@ -176,10 +176,21 @@ Both transports emit the same events for the same kind of failure:
 from the start produces `transport_error` on every attempt and no `closed_comms`. A drop does not
 always carry an error: a TCP peer that closes its end cleanly produces `closed_comms` alone.
 
-`transport_error` is the way to learn why the link is down. The error is the one the operating
-system or `serialport` gave, so its `code` is what to branch on (`ECONNREFUSED`, `EHOSTUNREACH`,
-`ENOENT`, `EACCES`). During an outage it repeats every `reconnectMs`. It is not emitted for errors
-caused by a `close()`, and listening for it is optional: with no listener nothing is thrown.
+`transport_error` is the way to learn why the link is down. The error is passed on as Node or
+`serialport` gave it, and the two differ in what they carry:
+
+| Transport | What the error carries | Examples |
+|---|---|---|
+| TCP | A `code` to branch on, and a message | `ECONNREFUSED`, `EHOSTUNREACH`, `ETIMEDOUT` |
+| Serial | A message only. `err.code` is `undefined` | `Error: No such file or directory, cannot open /dev/ttyNOPE`, `Error Resource temporarily unavailable Cannot lock port` |
+
+The serial message is the operating system's text and varies by platform, so it is for display and
+logs rather than for branching. To tell a missing device from a permission problem in code, call
+`serialSupport(path)`, which returns a `reason` (`missing`, `permission`). It does not detect a
+port that another process holds; that shows only as the `Cannot lock port` message.
+
+During an outage `transport_error` repeats every `reconnectMs`. It is not emitted for errors caused
+by a `close()`, and listening for it is optional: with no listener nothing is thrown.
 
 ```js
 transport.on('transport_error', (err) => showStatus('gateway link down: ' + err.message));
