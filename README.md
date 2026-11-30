@@ -233,10 +233,33 @@ retry is already pending. After a drop serial makes one attempt at once and then
 |---|---|
 | `setupSerial()`, `setupClient()` | Opens the link. Called on a transport that already has one, replaces it |
 | `write(bytes, cb)` | Sends an array of bytes or a `Buffer`. See below |
+| `retarget(...)` | Points the transport at another address and opens it at once. See below |
 | `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, or was never opened, makes sure one attempt is pending. Does not emit `closed_comms` |
 | `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. `cb`, if given, is called with no arguments once the link is down. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. May be called from a `closed_comms` listener to stop the automatic retry |
 | `on(event, fn)`, `removeListener(event, fn)` | Attach and detach listeners |
 | `NcdSerial.list()` | Static. Resolves with the serial ports `serialport` reports |
+
+**Changing the address.** `retarget()` takes what the constructor takes and moves the transport
+there, keeping its listeners and any parser attached to it:
+
+```js
+tcp.retarget('192.168.1.60', 2101);                      // another modem
+tcp.retarget('192.168.1.60', 2101, { reconnectMs: 2000 });
+serial.retarget('/dev/ttyUSB1', 115200);                 // another port
+serial.retarget('/dev/ttymxc2', 9600);                   // the same port at another baud rate
+```
+
+- An option that is left out keeps the value it has.
+- Everything is checked first. A bad address throws `ERR_NCD_NO_ADDRESS` and a bad option a
+  `TypeError`, and the current link is left as it was.
+- The current link is dropped without `closed_comms`, since it was asked for. `ready` follows when
+  the new link is up; if it cannot be opened, `transport_error` and the usual retries follow.
+- It cancels a pending retry, and it opens a transport that `close()` had stopped.
+- A request sent to the old address just before the call gets no answer and times out. Anything
+  the consumer remembers about the old modem (its address, its network ID) is the consumer's to
+  forget.
+
+Use it instead of assigning `host`, `port` or `_available`, or destroying `client`, from outside.
 
 **Writing.** `cb` is optional.
 
@@ -445,7 +468,7 @@ scripts below run, and the unit tests do not.
 
 ### Other test scripts
 
-Four more scripts are kept in the repository. `npm test` does not run them and they are not
+Five more scripts are kept in the repository. `npm test` does not run them and they are not
 published with the package. Run them from the checkout, after `npm install`.
 
 | Script | Tests | How to use |
@@ -453,6 +476,7 @@ published with the package. Run them from the checkout, after `npm install`.
 | `test/fuzz/parser-fuzz.js` | That the parser survives bad input: 300,000 short frames of random type, then 20 MB of noise | `node test/fuzz/parser-fuzz.js`. No hardware. Exits 1 if a decoder throws or noise yields a frame |
 | `test/fuzz/short-frames.js` | For each frame type, the data lengths at which decoding throws | `node test/fuzz/short-frames.js`, or add the path of another parser file to compare. No hardware. Exits 1 if any length throws |
 | `test/hardware/gateway-check.js` | The library against a real modem: support check, AT commands, timeouts, reconnect, close, a held port, TCP through a bridge, failure paths, a wrong baud rate | `PORT=/dev/ttymxc2 node test/hardware/gateway-check.js`, with the port free. About 75 s. Prints results to compare with the expected values |
+| `test/hardware/retarget.js` | `retarget()` on a real port: another baud rate and back, a missing device and back | `PORT=/dev/ttymxc2 node test/hardware/retarget.js`, with the port free. About 5 s |
 | `test/hardware/held-port.js` | What `transport_error` carries for a held port and for a missing device | `PORT=/dev/ttymxc2 node test/hardware/held-port.js`, with the port free. A few seconds |
 
 The hardware scripts only read from the modem. `test/hardware/README.md` has the Docker commands,

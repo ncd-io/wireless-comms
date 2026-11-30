@@ -512,3 +512,68 @@ test('a listener that throws does not cost the rest of the received chunk', asyn
 	assert.deepStrictEqual(seen, [1, 2, 3]);
 	serial.close();
 });
+
+test('retarget() moves to another port and baud rate at once, without closed_comms', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = [];
+	serial.on('ready', () => events.push('ready'));
+	serial.on('closed_comms', () => events.push('closed_comms'));
+	var ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	const first = FakeSerialPort.last();
+	ready = next(serial, 'ready');
+	serial.retarget('/dev/ttyOTHER', 9600);
+	assert.strictEqual(serial.available, false, 'down until the new port is open');
+	await ready;
+	await tick();
+	const second = FakeSerialPort.last();
+	assert.notStrictEqual(second, first);
+	assert.strictEqual(first.isOpen, false);
+	assert.strictEqual(second.path, '/dev/ttyOTHER');
+	assert.strictEqual(second.options.baudRate, 9600);
+	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.strictEqual(serial.write([1]), true);
+	assert.strictEqual(second.written.length, 1);
+	serial.close();
+});
+
+test('retarget() refuses a bad address or option and leaves the port open', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	const port = FakeSerialPort.last();
+	assert.throws(() => serial.retarget('', 115200), { code: 'ERR_NCD_NO_ADDRESS' });
+	assert.throws(() => serial.retarget('/dev/ttyOTHER', 0), { code: 'ERR_NCD_NO_ADDRESS' });
+	assert.throws(() => serial.retarget('/dev/ttyOTHER', 9600, { reconnectMs: 0 }), TypeError);
+	assert.throws(() => serial.retarget('/dev/ttyOTHER', 9600, {}, 'extra'), TypeError);
+	assert.strictEqual(serial.port, '/dev/ttyFAKE');
+	assert.strictEqual(serial.baudRate, 115200);
+	assert.strictEqual(serial.available, true);
+	assert.strictEqual(FakeSerialPort.last(), port);
+	assert.strictEqual(port.isOpen, true);
+	serial.close();
+});
+
+test('retarget() opens a closed transport, cancels a pending retry and takes reconnectMs', async (t) => {
+	quiet(t);
+	FakeSerialPort.failOpen = true;
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	serial.setupSerial();
+	await tick();
+	assert.notStrictEqual(serial.tout, null, 'a retry is pending');
+	FakeSerialPort.failOpen = false;
+	var ready = next(serial, 'ready');
+	serial.retarget('/dev/ttyOTHER', 115200, { reconnectMs: 75 });
+	assert.strictEqual(serial.tout, null);
+	await ready;
+	assert.strictEqual(serial.serialReconnectTime, 75);
+	await new Promise((done) => serial.close(done));
+	ready = next(serial, 'ready');
+	serial.retarget('/dev/ttyFAKE', 115200);
+	await ready;
+	assert.strictEqual(serial.available, true);
+	assert.strictEqual(serial.serialReconnectTime, 75);
+	serial.close();
+});

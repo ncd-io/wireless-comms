@@ -230,7 +230,7 @@ test('a request rejects at once when the transport refuses the write', async (t)
 		return true;
 	});
 	assert.ok(Date.now() - started < 1000, 'well before the 5 s response timeout');
-	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0, 'no listener left for the frame id');
+	assert.strictEqual(digi._internal.listenerCount('digi-response:1'), 0, 'no listener left for the frame id');
 });
 
 // RC-038: close() left the parser's error listener on the transport.
@@ -679,7 +679,7 @@ test('a command answered several times resolves with the first response; the res
 	transport.receive(answer(2));
 	transport.receive(answer(3));
 	assert.deepStrictEqual(frames.map((f) => f.data[0]), [1, 2, 3]);
-	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0, 'no listener left for that id');
+	assert.strictEqual(digi._internal.listenerCount('digi-response:1'), 0, 'no listener left for that id');
 });
 
 test('a fourth argument to at_command() is ignored', async () => {
@@ -688,7 +688,7 @@ test('a fourth argument to at_command() is ignored', async () => {
 	transport.receive(apiFrame(0x88, [1, 0x4e, 0x44, 0, 7]));
 	const res = await reply;
 	assert.strictEqual(Array.isArray(res), false, 'one frame, not an array of frames');
-	assert.strictEqual(digi._emitter.listenerCount('digi-response:1'), 0);
+	assert.strictEqual(digi._internal.listenerCount('digi-response:1'), 0);
 });
 
 // Every send method takes its payload and address as an array, a Buffer or a typed array.
@@ -782,4 +782,17 @@ test('transport is the transport the parser was given, and serial is the same ob
 	sent(digi.send.at_command('SL'));
 	assert.strictEqual(other.written.length, 1);
 	assert.strictEqual(transport.written.length, 0);
+});
+
+test("the parser's internal events are not on its public emitter", async () => {
+	const { transport, digi } = setup();
+	const seen = [];
+	digi.on('digi-response:1', () => seen.push('response'));
+	digi.on('close', () => seen.push('close'));
+	const reply = digi.send.at_command('SL');
+	transport.receive(apiFrame(0x88, [1, 0x53, 0x4c, 0x00, 0x42]));
+	assert.strictEqual((await reply).status, 'OK');
+	digi.close();
+	assert.deepStrictEqual(seen, []);
+	assert.strictEqual(transport._emitter.listenerCount('data'), 0, 'close() still detaches');
 });

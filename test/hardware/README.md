@@ -11,6 +11,7 @@ output with the expected values below.
 |---|---|---|
 | `gateway-check.js` | The full check: sections A to Z below | About 75 s |
 | `held-port.js` | What `transport_error` carries for a held port and for a missing device | A few seconds |
+| `retarget.js` | `retarget()`: the same port at 9600 baud and back, a missing device and back, with a parser attached | About 5 s |
 
 ## Before running
 
@@ -92,3 +93,15 @@ missing: code undefined | message Error: No such file or directory, cannot open 
 
 Inbound sensor data beyond counting it, a real TCP modem (K and L use a bridge in the same
 process), two containers contending for one port, OTA, and Windows.
+
+## What `retarget.js` prints
+
+```
+open at 115200: 8ms ready | available true | AT SL OK
+retarget to 9600: 6ms ready | available true | AT SL REJECTED Request timed out without response
+retarget to 115200: 3ms ready | available true | AT SL OK
+retarget to /dev/ttyNOPE: 4ms transport_error:... | 1006ms transport_error:... | 2009ms transport_error:... | available false | AT SL REJECTED Transport refused the write
+retarget back: 4ms ready | available true | AT SL OK
+```
+
+No line should show `closed_comms`.

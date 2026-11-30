@@ -611,3 +611,98 @@ test('inactivityTimeoutSec and connectTimeoutMs refuse a value no timer can take
 	assert.throws(() => new NcdTCP('h', 1, { connectTimeoutMs: -1 }), TypeError);
 	new NcdTCP('h', 1, { inactivityTimeoutSec: 2147483, connectTimeoutMs: 0 });
 });
+
+test('retarget() moves the link to another address at once, without closed_comms', async (t) => {
+	const { tcp, socket, events } = await connected(t);
+	const other = await server();
+	t.after(() => other.stop());
+	const gone = new Promise((done) => socket.on('close', done));
+	const connection = other.connection();
+	const ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', other.port);
+	assert.strictEqual(tcp.available, false, 'down until the new link is up');
+	const [second] = await connection;
+	await ready;
+	await gone;
+	assert.strictEqual(tcp.port, other.port);
+	assert.deepStrictEqual(events, ['ready', 'ready']);
+	const got = new Promise((done) => second.on('data', done));
+	assert.strictEqual(tcp.write([1, 2, 3]), true);
+	assert.deepStrictEqual(Array.from(await got), [1, 2, 3]);
+});
+
+test('retarget() keeps the options it is not given and takes the ones it is', async (t) => {
+	const { srv, tcp } = await connected(t);
+	const before = { reconnect: tcp.tcpReconnectTime, inactive: tcp.inactive_timeout, connect: tcp.connectTimeoutMs };
+	var ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', srv.port);
+	await ready;
+	assert.deepStrictEqual({ reconnect: tcp.tcpReconnectTime, inactive: tcp.inactive_timeout, connect: tcp.connectTimeoutMs }, before);
+	ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', srv.port, { reconnectMs: 75, connectTimeoutMs: undefined });
+	await ready;
+	assert.strictEqual(tcp.tcpReconnectTime, 75);
+	assert.strictEqual(tcp.connectTimeoutMs, before.connect);
+	assert.strictEqual(tcp.inactive_timeout, before.inactive);
+});
+
+test('retarget() refuses a bad address or option and leaves the link up', async (t) => {
+	const { srv, tcp, events } = await connected(t);
+	assert.throws(() => tcp.retarget('', 2101), { code: 'ERR_NCD_NO_ADDRESS' });
+	assert.throws(() => tcp.retarget('127.0.0.1', 0), { code: 'ERR_NCD_NO_ADDRESS' });
+	assert.throws(() => tcp.retarget('127.0.0.1', 2101, { reconnectMs: -1 }), TypeError);
+	assert.throws(() => tcp.retarget('127.0.0.1', 2101, { nope: 1 }), TypeError);
+	assert.throws(() => tcp.retarget('127.0.0.1', 2101, {}, 'extra'), TypeError);
+	assert.strictEqual(tcp.host, '127.0.0.1');
+	assert.strictEqual(tcp.port, srv.port);
+	assert.strictEqual(tcp.available, true);
+	await wait(30);
+	assert.deepStrictEqual(events, ['ready']);
+});
+
+test('retarget() opens a closed transport and cancels a pending retry', async (t) => {
+	quiet(t);
+	const srv = await server();
+	t.after(() => srv.stop());
+	const tcp = new NcdTCP('127.0.0.1', 1, { inactivityTimeoutSec: 0, reconnectMs: 40 });
+	t.after(() => tcp.close());
+	var drops = 0;
+	tcp.on('closed_comms', () => drops++);
+	const failed = next(tcp, 'transport_error');
+	tcp.setupClient();
+	await failed;
+	await wait(5);
+	assert.notStrictEqual(tcp.tout, null, 'a retry is pending');
+	var ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', srv.port);
+	assert.strictEqual(tcp.tout, null);
+	await ready;
+	await wait(80);
+	assert.strictEqual(srv.sockets.length, 1, 'the cancelled retry did not dial again');
+	await new Promise((done) => tcp.close(done));
+	ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', srv.port);
+	await ready;
+	assert.strictEqual(tcp.available, true);
+	assert.strictEqual(drops, 0);
+});
+
+test('a parser stays attached across retarget()', async (t) => {
+	const NcdDigiParser = require('../lib/protocol/NcdDigiParser.js');
+	const { apiFrame } = require('./helpers/fake-transport');
+	const { tcp } = await connected(t);
+	const digi = new NcdDigiParser(tcp);
+	t.after(() => digi.close());
+	const other = await server();
+	t.after(() => other.stop());
+	const connection = other.connection();
+	const ready = next(tcp, 'ready');
+	tcp.retarget('127.0.0.1', other.port);
+	const [second] = await connection;
+	await ready;
+	// The new peer answers the AT command the parser sends through the retargeted link.
+	second.on('data', (d) => { if(d[3] == 0x08) second.write(Buffer.from(apiFrame(0x88, [d[4], 0x53, 0x4c, 0x00, 0x42]))); });
+	const reply = await digi.send.at_command('SL');
+	assert.strictEqual(reply.status, 'OK');
+	assert.deepStrictEqual(reply.data, [0x42]);
+});
