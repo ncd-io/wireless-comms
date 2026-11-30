@@ -125,7 +125,7 @@ The constructors do no I/O. Call `setupSerial()` on an `NcdSerial`, or `setupCli
 | Option | Transport | Default | Meaning |
 |---|---|---|---|
 | `reconnectMs` | both | `5000` | Milliseconds to wait before a retry. Above 0, at most 2147483647 |
-| `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and reopened. `0` or `false` turns this off. At most 2147483 |
+| `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and re-dialled at once, with no `closed_comms`. `0` or `false` turns this off. At most 2147483 |
 | `connectTimeoutMs` | `NcdTCP` | `5000` | Milliseconds a dial may take before it is given up and reported as `transport_error`. `0` leaves it to the operating system, which can take minutes |
 | `keepAlive` | `NcdTCP` | `true` | Whether TCP keepalive is on |
 | `keepAliveInitialDelayMs` | `NcdTCP` | `0` | Idle milliseconds before the first keepalive probe. See below |
@@ -271,8 +271,9 @@ Use it instead of assigning `host`, `port` or `_available`, or destroying `clien
 
 **Is the link up?** `transport.available` is `true` while it is. It is read-only. (`_available`
 is the field behind it; older code reads and writes that, and it still works.) Do not track this from `closed_comms`
-alone: `reconnect()` and the TCP inactivity timeout take the link down for `reconnectMs` without
-emitting it, and writes fail in that gap. `ready` marks the end of every gap.
+alone: `reconnect()` takes the link down for `reconnectMs` without emitting it, and the TCP
+inactivity timeout and `retarget()` take it down for as long as the new connection takes. Writes
+fail in those gaps. `ready` marks the end of every gap.
 
 **Reopening after `close()`.** Wait for the `close(cb)` callback before calling `setupSerial()`
 again. A serial port reopened while the old one is still closing can fail with a lock error and

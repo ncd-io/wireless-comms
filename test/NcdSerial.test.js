@@ -591,3 +591,26 @@ test('setupSerial() on a port that is open reads as down until the replacement o
 	assert.strictEqual(serial.available, true);
 	serial.close();
 });
+
+test('a close this transport did not ask for is a drop, even with no error', async (t) => {
+	quiet(t);
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = [];
+	serial.on('ready', () => events.push('ready'));
+	serial.on('closed_comms', () => events.push('closed_comms'));
+	serial.on('transport_error', () => events.push('transport_error'));
+	var ready = next(serial, 'ready');
+	serial.setupSerial();
+	await ready;
+	const port = FakeSerialPort.last();
+	ready = next(serial, 'ready');
+	// Something outside the transport closes the port: 'close' arrives with no error.
+	port.close();
+	await tick();
+	assert.strictEqual(serial.available, false);
+	await ready;
+	assert.notStrictEqual(FakeSerialPort.last(), port);
+	assert.strictEqual(serial.available, true);
+	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
+	serial.close();
+});

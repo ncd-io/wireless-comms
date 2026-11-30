@@ -302,21 +302,38 @@ test('no transport_error after close()', async (t) => {
 	assert.strictEqual(failures, 0);
 });
 
-test('the inactivity timeout closes and re-dials, without closed_comms', async (t) => {
+test('the inactivity timeout closes and re-dials at once, without closed_comms', async (t) => {
 	quiet(t);
 	const srv = await server();
 	t.after(() => srv.stop());
-	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0.05 });
-	tcp.tcpReconnectTime = 30;
+	// reconnectMs is far longer than the test: the re-dial must not wait for it.
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0.05, reconnectMs: 5000 });
 	t.after(() => tcp.close());
 	const events = [];
 	tcp.on('ready', () => events.push('ready'));
 	tcp.on('closed_comms', () => events.push('closed_comms'));
+	tcp.on('transport_error', () => events.push('transport_error'));
 	tcp.setupClient();
 	await next(tcp, 'ready');
-	await next(tcp, 'ready'); // 50 ms of silence, then 30 ms, then connected again
+	const started = Date.now();
+	await next(tcp, 'ready', 500); // 50 ms of silence, then connected again
+	assert.ok(Date.now() - started < 400, 'no reconnectMs wait');
 	assert.deepStrictEqual(events, ['ready', 'ready']);
 	assert.ok(srv.sockets.length >= 2);
+	assert.strictEqual(tcp.tout, null);
+});
+
+test('the inactivity timeout leaves a dial that is still in flight alone', async (t) => {
+	quiet(t);
+	const net = require('net');
+	const dials = [];
+	t.mock.method(net.Socket.prototype, 'connect', function(){ dials.push(this); return this; });
+	const tcp = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0.02, connectTimeoutMs: 0, reconnectMs: 5000 });
+	t.after(() => tcp.close());
+	tcp.setupClient();
+	await wait(90);
+	assert.strictEqual(dials.length, 1);
+	assert.strictEqual(dials[0].destroyed, false);
 });
 
 // RC-031: close(cb) never called its callback.
