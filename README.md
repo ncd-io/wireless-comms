@@ -418,6 +418,21 @@ The tests need no hardware: the serial transport is tested against a stand-in fo
 TCP transport against loopback sockets. They are written for Node 20 and later and have been run
 on Node 24.
 
+### Other test scripts
+
+Four more scripts are kept in the repository. `npm test` does not run them and they are not
+published with the package. Run them from the checkout, after `npm ci`.
+
+| Script | Tests | How to use |
+|---|---|---|
+| `test/fuzz/parser-fuzz.js` | That the parser survives bad input: 300,000 short frames of random type, then 20 MB of noise | `node test/fuzz/parser-fuzz.js`. No hardware. Exits 1 if a decoder throws or noise yields a frame |
+| `test/fuzz/short-frames.js` | For each frame type, the data lengths at which decoding throws | `node test/fuzz/short-frames.js`, or add the path of another parser file to compare. No hardware. Exits 1 if any length throws |
+| `test/hardware/gateway-check.js` | The library against a real modem: support check, AT commands, timeouts, reconnect, close, a held port, TCP through a bridge, failure paths, a wrong baud rate | `PORT=/dev/ttymxc2 node test/hardware/gateway-check.js`, with the port free. About 75 s. Prints results to compare with the expected values |
+| `test/hardware/held-port.js` | What `transport_error` carries for a held port and for a missing device | `PORT=/dev/ttymxc2 node test/hardware/held-port.js`, with the port free. A few seconds |
+
+The hardware scripts only read from the modem. `test/hardware/README.md` has the Docker commands,
+what to stop first, and the expected output for each section.
+
 ## License
 
 MIT
