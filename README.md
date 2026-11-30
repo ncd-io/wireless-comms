@@ -182,12 +182,27 @@ always carry an error: a TCP peer that closes its end cleanly produces `closed_c
 | Transport | What the error carries | Examples |
 |---|---|---|
 | TCP | A `code` to branch on, and a message | `ECONNREFUSED`, `EHOSTUNREACH`, `ETIMEDOUT` |
-| Serial | A message only. `err.code` is `undefined` | `Error: No such file or directory, cannot open /dev/ttyNOPE`, `Error Resource temporarily unavailable Cannot lock port` |
+| Serial | A message, and a `code` in one case: `ERR_NCD_PORT_BUSY`. Otherwise `err.code` is `undefined` | `Error: No such file or directory, cannot open /dev/ttyNOPE`, `Error Resource temporarily unavailable Cannot lock port` |
 
 The serial message is the operating system's text and varies by platform, so it is for display and
-logs rather than for branching. To tell a missing device from a permission problem in code, call
-`serialSupport(path)`, which returns a `reason` (`missing`, `permission`). It does not detect a
-port that another process holds; that shows only as the `Cannot lock port` message.
+logs rather than for branching. Two things can be told apart in code:
+
+- **The port is held by another process.** `serialport` gives no code for this, so the transport
+  adds one: `err.code` is `ERR_NCD_PORT_BUSY`. The usual cause is a second container or service
+  with the same port open.
+- **A missing device or a permission problem.** Call `serialSupport(path)`, which returns a
+  `reason` (`missing`, `permission`). It opens nothing, so it cannot see a held port.
+
+```js
+transport.on('transport_error', (err) => {
+	if(err.code == 'ERR_NCD_PORT_BUSY') showStatus('another program has the serial port open');
+});
+```
+
+`ERR_NCD_PORT_BUSY` has two limits. The lock it reports is advisory: a program that opens the port
+without taking the lock (`screen`, `cat`) is not detected, and both then read the same bytes. And
+on Windows a held port reports "Access denied", the same as a permission problem, so no code is
+set there.
 
 During an outage `transport_error` repeats every `reconnectMs`. It is not emitted for errors caused
 by a `close()`, and listening for it is optional: with no listener nothing is thrown.

@@ -436,6 +436,33 @@ test('a port that will not open emits transport_error per attempt and no closed_
 	serial.close();
 });
 
+test('a port held by another process gives transport_error the code ERR_NCD_PORT_BUSY', async (t) => {
+	quiet(t);
+	FakeSerialPort.failOpen = 'Error Resource temporarily unavailable Cannot lock port';
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const errors = [];
+	serial.on('transport_error', (err) => errors.push(err));
+	serial.setupSerial();
+	await tick();
+	assert.strictEqual(errors.length, 1);
+	assert.strictEqual(errors[0].code, 'ERR_NCD_PORT_BUSY');
+	assert.match(errors[0].message, /Cannot lock port/);
+	serial.close();
+});
+
+test('any other failed open has no code', async (t) => {
+	quiet(t);
+	FakeSerialPort.failOpen = true;
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const errors = [];
+	serial.on('transport_error', (err) => errors.push(err));
+	serial.setupSerial();
+	await tick();
+	assert.strictEqual(errors.length, 1);
+	assert.strictEqual(errors[0].code, undefined);
+	serial.close();
+});
+
 test('a drop emits transport_error with the cause, then closed_comms', async (t) => {
 	quiet(t);
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);

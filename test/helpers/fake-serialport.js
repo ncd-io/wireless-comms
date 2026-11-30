@@ -23,7 +23,9 @@ class FakeSerialPort extends EventEmitter{
 	open(cb){
 		setImmediate(() => {
 			if(FakeSerialPort.failOpen){
-				if(cb) cb(new Error('Error: No such file or directory, cannot open ' + this.path));
+				// failOpen may be the message to fail with, as serialport words it.
+				var message = typeof FakeSerialPort.failOpen == 'string' ? FakeSerialPort.failOpen : 'Error: No such file or directory, cannot open ' + this.path;
+				if(cb) cb(new Error(message));
 				return;
 			}
 			this.isOpen = true;
