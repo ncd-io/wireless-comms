@@ -18,6 +18,31 @@ function next(target, event, ms = 1000){
 	});
 }
 
+// Resolves with the next comms_status whose status (and reason, if given) match.
+function nextStatus(target, status, reason, ms = 1000){
+	return new Promise((resolve, reject) => {
+		var done = false;
+		var timer = setTimeout(() => {
+			if(!done){ done = true; reject(new Error('timed out waiting for comms_status "' + status + (reason ? ':' + reason : '') + '"')); }
+		}, ms);
+		target.on('comms_status', (s) => {
+			if(done || s.status != status || (reason && s.reason != reason)) return;
+			done = true;
+			clearTimeout(timer);
+			resolve(s);
+		});
+	});
+}
+// The link came up.
+function up(target, ms){ return nextStatus(target, 'connected', null, ms); }
+// The link went down without being asked to.
+function dropped(target, ms){ return nextStatus(target, 'disconnected', 'dropped', ms); }
+// Records every comms_status on `list` as 'status:reason'.
+function track(target, list){
+	target.on('comms_status', (s) => list.push(s.status + ':' + s.reason));
+	return list;
+}
+
 function wait(ms){
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -57,4 +82,4 @@ function quiet(t){
 	t.after(() => { console.log = log; });
 }
 
-module.exports = { next, wait, tick, server, quiet };
+module.exports = { next, nextStatus, up, dropped, track, wait, tick, server, quiet };

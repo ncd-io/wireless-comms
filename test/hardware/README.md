@@ -73,8 +73,8 @@ Addresses, firmware and signal values are the modem's own and will differ elsewh
 | F | `reconnect()`, `close(cb)`, then `setupSerial()` at once | A write in the gap is refused at once; back after about 5 s; `close` calls back in a few ms; the port reopens and answers |
 | J | A second transport opens the held port | `transport_error:ERR_NCD_PORT_BUSY` on every attempt; the first link still answers |
 | K | TCP to the modem, through a loopback bridge the script starts | AT commands answer |
-| L | A stray `0x7E` ahead of a response; the bridge stopped, restarted, and never reachable | One `frame_too_long` notice and the response still resolves. Stopped: `closed_comms` once, then `te:ECONNREFUSED` per attempt. Restarted: `ready`. Never reachable: `te:ECONNREFUSED` only, no `closed_comms` |
-| H | A device that does not exist | `transport_error` per attempt with a message and no code; no `closed_comms` |
+| L | A stray `0x7E` ahead of a response; the bridge stopped, restarted, and never reachable | One `frame_too_long` notice and the response still resolves. Stopped: `disconnected:dropped` once, then `te:ECONNREFUSED` per attempt. Restarted: `connected:opened`. Never reachable: `disconnected:starting`, then `te:ECONNREFUSED` only, and no `disconnected:dropped` |
+| H | A device that does not exist | `disconnected:starting`, then `transport_error` per attempt with a message and no code; no `disconnected:dropped` |
 | I | No address on serial and TCP; a fourth argument to `NcdTCP` | `ERR_NCD_NO_ADDRESS`, `ERR_NCD_NO_ADDRESS`, `TypeError` |
 | G | The port at 9600 baud, 30 s | Opens; the AT command times out. `framing_lost` appears only if the modem or sensors send during the window; with a silent link there are no notices |
 | Z | Back at 115200 | `OK`, and `library log lines suppressed in this run: 0`: the library writes nothing to the console |
@@ -97,11 +97,12 @@ process), two containers contending for one port, OTA, and Windows.
 ## What `retarget.js` prints
 
 ```
-open at 115200: 8ms ready | available true | AT SL OK
-retarget to 9600: 6ms ready | available true | AT SL REJECTED Request timed out without response
-retarget to 115200: 3ms ready | available true | AT SL OK
-retarget to /dev/ttyNOPE: 4ms transport_error:... | 1006ms transport_error:... | 2009ms transport_error:... | available false | AT SL REJECTED Transport refused the write
-retarget back: 4ms ready | available true | AT SL OK
+open at 115200: 4ms disconnected:starting | 8ms connected:opened | available true | AT SL OK
+retarget to 9600: 2ms disconnected:retarget | 5ms connected:opened | available true | AT SL REJECTED Request timed out without response
+retarget to 115200: 1ms disconnected:retarget | 4ms connected:opened | available true | AT SL OK
+retarget to /dev/ttyNOPE: 1ms disconnected:retarget | 4ms transport_error:... | 1007ms transport_error:... | 2010ms transport_error:... | available false | AT SL REJECTED Transport refused the write
+retarget back: 3ms connected:opened | available true | AT SL OK
 ```
 
-No line should show `closed_comms`.
+No line should show `disconnected:dropped`. The last step shows no `disconnected` because the
+transport already was.

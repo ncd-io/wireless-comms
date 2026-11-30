@@ -28,7 +28,7 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
 
   const t = new comms.NcdSerial(PORT, BAUD);
   const digi = new comms.NcdDigiParser(t);
-  const ev = []; for (const e of ['ready', 'closed_comms']) t.on(e, () => ev.push(e)); t.on('transport_error', (err) => ev.push('transport_error:' + (err.code || err.message)));
+  const ev = []; t.on('comms_status', (s) => ev.push(s.status + ':' + s.reason)); t.on('transport_error', (err) => ev.push('transport_error:' + (err.code || err.message)));
   const notices = {}; digi.on('protocol_comms_notice', (n) => { notices[n.notice] = (notices[n.notice] || 0) + 1; });
   const types = {}; let rx = 0; const macs = new Set();
   digi.on('digi_frame', f => { types[f.type] = (types[f.type] || 0) + 1; });
@@ -58,7 +58,7 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
 
   // J: a second transport on the same device while the first holds it.
   const t2 = new comms.NcdSerial(PORT, BAUD, { reconnectMs: 400 }); const ev2 = [];
-  t2.on('ready', () => ev2.push('ready')); t2.on('closed_comms', () => ev2.push('closed_comms')); t2.on('transport_error', (e) => ev2.push('transport_error:' + (e.code || e.message)));
+  t2.on('comms_status', (s) => ev2.push(s.status + ':' + s.reason)); t2.on('transport_error', (e) => ev2.push('transport_error:' + (e.code || e.message)));
   t2.setupSerial(); await wait(1500); await new Promise(r => t2.close(r));
   say('J second open of the held port, 1.5 s:', ev2.length ? ev2.join(' | ') : 'no events', '| first still answers:', show(await timed(digi.send.at_command('SL'))));
 
@@ -70,7 +70,7 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
   const mk = () => net.createServer((s) => { sock = s; s.on('data', (d) => sp.write(d)); s.on('error', () => {}); s.on('close', () => { if (sock === s) sock = null; }); });
   let srv = mk(); await new Promise(r => srv.listen(0, '127.0.0.1', r)); const tcpPort = srv.address().port;
   const tcp = new comms.NcdTCP('127.0.0.1', tcpPort, { reconnectMs: 500, inactivityTimeoutSec: 0 }); const tdigi = new comms.NcdDigiParser(tcp);
-  const tev = []; tcp.on('ready', () => tev.push('ready')); tcp.on('closed_comms', () => tev.push('closed_comms')); tcp.on('transport_error', (e) => tev.push('te:' + e.code));
+  const tev = []; tcp.on('comms_status', (s) => tev.push(s.status + ':' + s.reason)); tcp.on('transport_error', (e) => tev.push('te:' + e.code));
   const tn = []; tdigi.on('protocol_comms_notice', (n) => tn.push(n.notice));
   tcp.setupClient(); await until(() => tcp._available, 3000);
   say('K TCP via bridge: available', tcp._available, '| AT SL:', show(await timed(tdigi.send.at_command('SL'))), '| AT ID:', show(await timed(tdigi.send.at_command('ID'))));
@@ -81,14 +81,14 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
   tev.length = 0; srv = mk(); await new Promise(r => srv.listen(tcpPort, '127.0.0.1', r)); await until(() => tcp._available, 3000);
   say('  bridge back:', tev.join(' '), '| AT SL:', show(await timed(tdigi.send.at_command('SL'))));
   await new Promise(r => tcp.close(r)); tdigi.close(); if (sock) sock.destroy(); await new Promise(r => srv.close(r));
-  const dead = new comms.NcdTCP('127.0.0.1', tcpPort, { reconnectMs: 300 }); const dev = []; dead.on('closed_comms', () => dev.push('closed_comms')); dead.on('transport_error', (e) => dev.push('te:' + e.code));
+  const dead = new comms.NcdTCP('127.0.0.1', tcpPort, { reconnectMs: 300 }); const dev = []; dead.on('comms_status', (s) => dev.push(s.status + ':' + s.reason)); dead.on('transport_error', (e) => dev.push('te:' + e.code));
   dead.setupClient(); await wait(1100); dead.close();
   say('  TCP never reachable, 1.1 s:', dev.join(' '));
   await new Promise(r => sp.close(r));
 
   // H, I: failure paths.
   const nope = new comms.NcdSerial('/dev/ttyNOPE', BAUD, { reconnectMs: 400 }); const nev = [];
-  nope.on('closed_comms', () => nev.push('closed_comms')); nope.on('transport_error', (e) => nev.push('te:' + (e.code || e.message)));
+  nope.on('comms_status', (s) => nev.push(s.status + ':' + s.reason)); nope.on('transport_error', (e) => nev.push('te:' + (e.code || e.message)));
   nope.setupSerial(); await wait(1500); nope.close();
   say('H missing device, 1.5 s:', nev.join(' | '));
   const thrown = (fn) => { try { fn(); return 'did not throw'; } catch (e) { return e.code || e.constructor.name; } };

@@ -3,13 +3,13 @@ const FakeSerialPort = require('./helpers/fake-serialport');
 const test = require('node:test');
 const assert = require('node:assert');
 const NcdSerial = require('../lib/transport/NcdSerial.js');
-const { next, tick, quiet } = require('./helpers/util');
+const { next, nextStatus, up, dropped, track, tick, quiet } = require('./helpers/util');
 
 test.beforeEach(() => FakeSerialPort.reset());
 
 test('setupSerial() opens the port and announces ready', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	assert.strictEqual(serial._available, true);
@@ -19,7 +19,7 @@ test('setupSerial() opens the port and announces ready', async () => {
 
 test('incoming data is emitted one byte at a time', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	const seen = [];
@@ -67,7 +67,7 @@ test('no retry handle is left behind once the port is open', async (t) => {
 // RC-002 and the write-on-closed-link ruling: nothing is queued for the next ready.
 test('write() on a closed port fails at once and is never replayed', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	const listeners = serial._emitter.listenerCount('ready');
+	const listeners = serial._emitter.listenerCount('comms_status');
 
 	var error;
 	const returned = serial.write([1, 2, 3], (err) => { error = err; });
@@ -76,11 +76,11 @@ test('write() on a closed port fails at once and is never replayed', async () =>
 	await tick();
 	assert.ok(error instanceof Error);
 	assert.strictEqual(error.code, 'ERR_NCD_NOT_CONNECTED');
-	assert.strictEqual(serial._emitter.listenerCount('ready'), listeners, 'no listener left behind');
+	assert.strictEqual(serial._emitter.listenerCount('comms_status'), listeners, 'no listener left behind');
 
 	assert.strictEqual(serial.write([4, 5, 6]), false, 'no callback is fine');
 
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	await tick();
@@ -89,7 +89,7 @@ test('write() on a closed port fails at once and is never replayed', async () =>
 
 test('write() on an open port passes the bytes through', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	var error = 'not called';
@@ -103,15 +103,14 @@ test('write() on an open port passes the bytes through', async () => {
 async function opened(){
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const events = [];
-	serial.on('ready', () => events.push('ready'));
-	serial.on('closed_comms', () => events.push('closed_comms'));
-	const ready = next(serial, 'ready');
+	track(serial, events);
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	return { serial, events, port: FakeSerialPort.last() };
 }
 
-test('an unexpected drop announces closed_comms and reopens at once', async (t) => {
+test('an unexpected drop is announced and the port reopens at once', async (t) => {
 	quiet(t);
 	const { serial, events, port } = await opened();
 	port.simulateDrop();
@@ -119,7 +118,7 @@ test('an unexpected drop announces closed_comms and reopens at once', async (t) 
 	assert.strictEqual(FakeSerialPort.instances.length, 2, 'a new port object, with no delay');
 	await tick();
 	assert.strictEqual(serial._available, true);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
 });
 
 test('a drop whose device is gone retries every 5 seconds until it is back', async (t) => {
@@ -137,11 +136,11 @@ test('a drop whose device is gone retries every 5 seconds until it is back', asy
 	t.mock.timers.tick(5000);
 	await tick();
 	assert.strictEqual(serial._available, true);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
 	assert.strictEqual(serial.tout, null);
 });
 
-test('reconnect() on an open port closes it and reopens after 5 seconds, without closed_comms', async (t) => {
+test('reconnect() on an open port closes it and reopens after 5 seconds', async (t) => {
 	quiet(t);
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const { serial, events, port } = await opened();
@@ -156,7 +155,7 @@ test('reconnect() on an open port closes it and reopens after 5 seconds, without
 	await tick();
 	assert.strictEqual(FakeSerialPort.instances.length, 2);
 	assert.strictEqual(serial._available, true);
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:reconnect', 'connected:opened']);
 });
 
 test('reconnect() on a port that is already retrying opens no second port', async (t) => {
@@ -195,7 +194,7 @@ test('close() cancels a pending retry', async (t) => {
 test('close() while the port is still opening leaves it closed and unannounced', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	var readies = 0;
-	serial.on('ready', () => readies++);
+	serial.on('comms_status', (s) => { if(s.status == 'connected') readies++; });
 	serial.setupSerial();
 	serial.close();
 	await tick();
@@ -234,7 +233,7 @@ test('a port object that has been replaced is ignored', async (t) => {
 	port.simulateDrop();
 	await tick();
 	assert.deepStrictEqual(seen, []);
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:replaced', 'connected:opened']);
 	assert.strictEqual(FakeSerialPort.instances.length, 2);
 	assert.strictEqual(serial._available, true);
 });
@@ -302,12 +301,12 @@ test('a bad options argument is refused', () => {
 	assert.throws(() => new NcdSerial('/dev/ttyFAKE', 115200, { inactivityTimeoutSec: 5 }), /inactivityTimeoutSec/);
 });
 
-// RC-035: the reopen that follows closed_comms undid a close() made by a listener.
-test('close() from inside a closed_comms listener holds: no reopen, no retry', async (t) => {
+// RC-035: the reopen that follows a drop undid a close() made by a listener.
+test('close() from inside a status listener holds: no reopen, no retry', async (t) => {
 	quiet(t);
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const { serial, events, port } = await opened();
-	serial.on('closed_comms', () => serial.close());
+	serial.on('comms_status', (s) => { if(s.reason == 'dropped') serial.close(); });
 	port.simulateDrop();
 	await tick();
 	assert.strictEqual(FakeSerialPort.instances.length, 1, 'no new port object');
@@ -316,18 +315,18 @@ test('close() from inside a closed_comms listener holds: no reopen, no retry', a
 	await tick();
 	assert.strictEqual(FakeSerialPort.instances.length, 1);
 	assert.strictEqual(serial._available, false);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'stopped:closed']);
 });
 
-test('setupSerial() from inside a closed_comms listener opens one port, not two', async (t) => {
+test('setupSerial() from inside a status listener opens one port, not two', async (t) => {
 	quiet(t);
 	const { serial, events, port } = await opened();
-	serial.on('closed_comms', () => serial.setupSerial());
+	serial.on('comms_status', (s) => { if(s.reason == 'dropped') serial.setupSerial(); });
 	port.simulateDrop();
 	await tick();
 	assert.strictEqual(FakeSerialPort.instances.length, 2);
 	assert.strictEqual(serial._available, true);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
 });
 
 // RC-036: close(cb) called back before a port that was still opening had been closed.
@@ -403,7 +402,7 @@ test('reconnect() with no path does not throw from the retry timer, and goes idl
 	assert.strictEqual(serial.tout, null);
 });
 
-test('a path cleared while the port is open: a drop does not throw, the transport goes idle', async (t) => {
+test('a path cleared while the port is open: a drop does not throw, the transport stops', async (t) => {
 	quiet(t);
 	const { serial, events, port } = await opened();
 	serial.port = undefined;
@@ -412,11 +411,11 @@ test('a path cleared while the port is open: a drop does not throw, the transpor
 	assert.strictEqual(FakeSerialPort.instances.length, 1, 'no reopen was attempted');
 	assert.strictEqual(serial._available, false);
 	assert.strictEqual(serial.tout, null);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'stopped:no_address']);
 });
 
-// RC-040: a failed open is reported by transport_error, with the error, and never by closed_comms.
-test('a port that will not open emits transport_error per attempt and no closed_comms', async (t) => {
+// RC-040: a failed open is reported by transport_error, with the error, and never as a drop.
+test('a port that will not open emits transport_error per attempt and never reads as dropped', async (t) => {
 	quiet(t);
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	FakeSerialPort.failOpen = true;
@@ -424,7 +423,7 @@ test('a port that will not open emits transport_error per attempt and no closed_
 	const errors = [];
 	var drops = 0;
 	serial.on('transport_error', (err) => errors.push(err));
-	serial.on('closed_comms', () => drops++);
+	serial.on('comms_status', (s) => { if(s.reason == 'dropped') drops++; });
 	serial.setupSerial();
 	await tick();
 	assert.strictEqual(errors.length, 1);
@@ -463,17 +462,17 @@ test('any other failed open has no code', async (t) => {
 	serial.close();
 });
 
-test('a drop emits transport_error with the cause, then closed_comms', async (t) => {
+test('a drop emits transport_error with the cause, then the change of status', async (t) => {
 	quiet(t);
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const events = [];
 	serial.on('transport_error', (err) => events.push(['transport_error', err instanceof Error]));
-	serial.on('closed_comms', () => events.push(['closed_comms']));
-	const ready = next(serial, 'ready');
+	serial.on('comms_status', (s) => events.push([s.status, s.reason]));
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	FakeSerialPort.last().simulateDrop();
-	assert.deepStrictEqual(events, [['transport_error', true], ['closed_comms']]);
+	assert.deepStrictEqual(events, [['disconnected', 'starting'], ['connected', 'opened'], ['transport_error', true], ['disconnected', 'dropped']]);
 	serial.close();
 });
 
@@ -492,7 +491,7 @@ test('no transport_error from a port that close() caught while opening', async (
 test('available says whether the link is up, and cannot be assigned', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	assert.strictEqual(serial.available, false);
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	assert.strictEqual(serial.available, true);
@@ -503,7 +502,7 @@ test('available says whether the link is up, and cannot be assigned', async () =
 
 test('a listener that throws does not cost the rest of the received chunk', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	const seen = [];
@@ -513,16 +512,15 @@ test('a listener that throws does not cost the rest of the received chunk', asyn
 	serial.close();
 });
 
-test('retarget() moves to another port and baud rate at once, without closed_comms', async () => {
+test('retarget() moves to another port and baud rate at once', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const events = [];
-	serial.on('ready', () => events.push('ready'));
-	serial.on('closed_comms', () => events.push('closed_comms'));
-	var ready = next(serial, 'ready');
+	track(serial, events);
+	var ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	const first = FakeSerialPort.last();
-	ready = next(serial, 'ready');
+	ready = up(serial);
 	serial.retarget('/dev/ttyOTHER', 9600);
 	assert.strictEqual(serial.available, false, 'down until the new port is open');
 	await ready;
@@ -532,7 +530,7 @@ test('retarget() moves to another port and baud rate at once, without closed_com
 	assert.strictEqual(first.isOpen, false);
 	assert.strictEqual(second.path, '/dev/ttyOTHER');
 	assert.strictEqual(second.options.baudRate, 9600);
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:retarget', 'connected:opened']);
 	assert.strictEqual(serial.write([1]), true);
 	assert.strictEqual(second.written.length, 1);
 	serial.close();
@@ -540,7 +538,7 @@ test('retarget() moves to another port and baud rate at once, without closed_com
 
 test('retarget() refuses a bad address or option and leaves the port open', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	const port = FakeSerialPort.last();
@@ -564,13 +562,13 @@ test('retarget() opens a closed transport, cancels a pending retry and takes rec
 	await tick();
 	assert.notStrictEqual(serial.tout, null, 'a retry is pending');
 	FakeSerialPort.failOpen = false;
-	var ready = next(serial, 'ready');
+	var ready = up(serial);
 	serial.retarget('/dev/ttyOTHER', 115200, { reconnectMs: 75 });
 	assert.strictEqual(serial.tout, null);
 	await ready;
 	assert.strictEqual(serial.serialReconnectTime, 75);
 	await new Promise((done) => serial.close(done));
-	ready = next(serial, 'ready');
+	ready = up(serial);
 	serial.retarget('/dev/ttyFAKE', 115200);
 	await ready;
 	assert.strictEqual(serial.available, true);
@@ -580,10 +578,10 @@ test('retarget() opens a closed transport, cancels a pending retry and takes rec
 
 test('setupSerial() on a port that is open reads as down until the replacement opens', async () => {
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
-	var ready = next(serial, 'ready');
+	var ready = up(serial);
 	serial.setupSerial();
 	await ready;
-	ready = next(serial, 'ready');
+	ready = up(serial);
 	serial.setupSerial();
 	assert.strictEqual(serial.available, false);
 	assert.strictEqual(serial.write([1]), false, 'a write in the gap is refused');
@@ -596,14 +594,13 @@ test('a close this transport did not ask for is a drop, even with no error', asy
 	quiet(t);
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const events = [];
-	serial.on('ready', () => events.push('ready'));
-	serial.on('closed_comms', () => events.push('closed_comms'));
+	track(serial, events);
 	serial.on('transport_error', () => events.push('transport_error'));
-	var ready = next(serial, 'ready');
+	var ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	const port = FakeSerialPort.last();
-	ready = next(serial, 'ready');
+	ready = up(serial);
 	// Something outside the transport closes the port: 'close' arrives with no error.
 	port.close();
 	await tick();
@@ -611,7 +608,7 @@ test('a close this transport did not ask for is a drop, even with no error', asy
 	await ready;
 	assert.notStrictEqual(FakeSerialPort.last(), port);
 	assert.strictEqual(serial.available, true);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
 	serial.close();
 });
 
@@ -626,19 +623,21 @@ test('a retry or a drop with no usable path reports transport_error and goes idl
 	assert.deepStrictEqual(codes, ['ERR_NCD_NO_ADDRESS']);
 	t.mock.timers.tick(60000);
 	assert.deepStrictEqual(codes, ['ERR_NCD_NO_ADDRESS'], 'once, not on a loop');
+	assert.strictEqual(idle.status, 'stopped');
 	t.mock.timers.reset();
 
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const events = [];
-	serial.on('closed_comms', () => events.push('closed_comms'));
+	track(serial, events);
 	serial.on('transport_error', (err) => events.push(err.code || err.message));
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	serial.port = undefined;
 	FakeSerialPort.last().simulateDrop();
 	await tick();
-	assert.deepStrictEqual(events, ['Port disconnected', 'closed_comms', 'ERR_NCD_NO_ADDRESS']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'Port disconnected', 'disconnected:dropped', 'stopped:no_address', 'ERR_NCD_NO_ADDRESS']);
+	assert.strictEqual(serial.status, 'stopped');
 });
 
 test('the serial transport writes nothing to console.log', async (t) => {
@@ -652,7 +651,7 @@ test('the serial transport writes nothing to console.log', async (t) => {
 	serial.setupSerial();
 	await tick();
 	FakeSerialPort.failOpen = false;
-	const ready = next(serial, 'ready');
+	const ready = up(serial);
 	serial.retarget('/dev/ttyFAKE', 115200);
 	await ready;
 	FakeSerialPort.last().simulateDrop();
@@ -661,4 +660,91 @@ test('the serial transport writes nothing to console.log', async (t) => {
 	serial.close();
 	await tick();
 	assert.deepStrictEqual(lines, []);
+});
+
+// comms_status: the state of the link, emitted on every change.
+test('a new transport reads init, and its status follows the link from there', async (t) => {
+	quiet(t);
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = track(serial, []);
+	assert.strictEqual(serial.status, 'init');
+	const ready = up(serial);
+	serial.setupSerial();
+	assert.strictEqual(serial.status, 'disconnected');
+	await ready;
+	assert.strictEqual(serial.status, 'connected');
+	await new Promise((done) => serial.close(done));
+	assert.strictEqual(serial.status, 'stopped');
+	const again = up(serial);
+	serial.setupSerial();
+	await again;
+	serial.close();
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'stopped:closed',
+		'disconnected:starting', 'connected:opened', 'stopped:closed']);
+	assert.throws(() => { serial.status = 'init'; }, TypeError);
+});
+
+test('retries that keep failing are one change to disconnected, not one per attempt', async (t) => {
+	quiet(t);
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	FakeSerialPort.failOpen = true;
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = track(serial, []);
+	const notices = [];
+	serial.on('transport_comms_notice', (n) => notices.push(n));
+	var errors = 0;
+	serial.on('transport_error', () => errors++);
+	serial.setupSerial();
+	await tick();
+	t.mock.timers.tick(5000);
+	await tick();
+	t.mock.timers.tick(5000);
+	await tick();
+	assert.strictEqual(errors, 3);
+	assert.deepStrictEqual(events, ['disconnected:starting']);
+	assert.deepStrictEqual(notices, [
+		{ notice: 'retry_scheduled', delayMs: 5000 },
+		{ notice: 'retry_scheduled', delayMs: 5000 },
+		{ notice: 'retry_scheduled', delayMs: 5000 }
+	]);
+	serial.close();
+	assert.deepStrictEqual(events, ['disconnected:starting', 'stopped:closed']);
+});
+
+test('reconnect() and close() on a transport that was never started', (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = track(serial, []);
+	serial.reconnect();
+	assert.deepStrictEqual(events, ['disconnected:starting']);
+	serial.close();
+	assert.deepStrictEqual(events, ['disconnected:starting', 'stopped:closed']);
+	const fresh = new NcdSerial('/dev/ttyFAKE', 115200);
+	const seen = track(fresh, []);
+	fresh.close();
+	assert.deepStrictEqual(seen, ['stopped:closed']);
+});
+
+test('ready and closed_comms are gone, and an error from a discarded port is only a notice', async (t) => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const old = [];
+	serial.on('ready', () => old.push('ready'));
+	serial.on('closed_comms', () => old.push('closed_comms'));
+	const notices = [];
+	serial.on('transport_comms_notice', (n) => notices.push(n));
+	var errors = 0;
+	serial.on('transport_error', () => errors++);
+	var ready = up(serial);
+	serial.setupSerial();
+	await ready;
+	const first = FakeSerialPort.last();
+	first.simulateDrop();
+	await up(serial);
+	first.emit('error', new Error('late error from the old port'));
+	assert.strictEqual(errors, 1, 'only the drop itself');
+	assert.strictEqual(notices.length, 1);
+	assert.strictEqual(notices[0].notice, 'stale_error');
+	assert.match(notices[0].error.message, /late error/);
+	serial.close();
+	assert.deepStrictEqual(old, []);
 });

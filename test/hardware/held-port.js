@@ -8,7 +8,8 @@ const comms = require(process.env.WC || require('path').resolve(__dirname, '../.
 const PORT = process.env.PORT || '/dev/ttymxc2';
 const log = console.log; console.log = () => {};
 const a = new comms.NcdSerial(PORT, 115200);
-a.on('ready', () => {
+a.on('comms_status', (s) => {
+  if (s.status != 'connected') return;
   log('first link ready');
   const b = new comms.NcdSerial(PORT, 115200);
   b.on('transport_error', (err) => { log('second: code', err.code, '| message', err.message); b.close(); 

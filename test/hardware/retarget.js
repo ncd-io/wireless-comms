@@ -2,7 +2,7 @@
 // does not exist, and back again. A parser stays attached throughout. Sends AT queries only; at
 // 9600 baud the modem sees one of them as noise.
 // Expected: "ready" within a few ms of each retarget to the real port, AT SL answered at 115200
-// and timing out at 9600, transport_error for the missing device, and no closed_comms anywhere.
+// and timing out at 9600, transport_error for the missing device, and no 'disconnected:dropped' anywhere.
 //
 //   PORT  serial device, default /dev/ttymxc2
 //   WC    directory of the package to test, default this checkout
@@ -11,7 +11,7 @@ const PORT = process.env.PORT || '/dev/ttymxc2';
 const log = console.log; console.log = () => {};
 const t = new comms.NcdSerial(PORT, 115200, { reconnectMs: 1000 }); const digi = new comms.NcdDigiParser(t);
 let s = Date.now(); const ev = []; const rel = () => (Date.now() - s) + 'ms';
-t.on('ready', () => ev.push(rel() + ' ready')); t.on('closed_comms', () => ev.push(rel() + ' closed_comms'));
+t.on('comms_status', (s) => ev.push(rel() + ' ' + s.status + ':' + s.reason));
 t.on('transport_error', (e) => ev.push(rel() + ' transport_error:' + (e.code || e.message)));
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 const at = async () => { try { const r = await digi.send.withTimeout(1000).at_command('SL'); return r.status; } catch (e) { return 'REJECTED ' + (e.error || e); } };

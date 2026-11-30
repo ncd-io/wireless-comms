@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const NcdTCP = require('../lib/transport/NcdTCP.js');
-const { next, wait, server, quiet } = require('./helpers/util');
+const { next, nextStatus, up, dropped, track, wait, server, quiet } = require('./helpers/util');
 
 test('reconnect() waits 5 seconds before re-dialling', (t) => {
 	t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -38,7 +38,7 @@ test('a connect that beats a pending re-dial leaves no retry handle behind', asy
 
 	tcp.reconnect();
 	assert.notStrictEqual(tcp.tout, null, 'a re-dial is pending');
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	await ready;
 	assert.strictEqual(tcp.tout, null);
@@ -50,7 +50,7 @@ test('write() on a closed socket fails at once, queues nothing and dials nothing
 	t.after(() => srv.stop());
 	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0 });
 	t.after(() => tcp.close());
-	const listeners = tcp._emitter.listenerCount('ready');
+	const listeners = tcp._emitter.listenerCount('comms_status');
 
 	var error;
 	const returned = tcp.write([1, 2, 3], (err) => { error = err; });
@@ -59,13 +59,13 @@ test('write() on a closed socket fails at once, queues nothing and dials nothing
 	await wait(5);
 	assert.ok(error instanceof Error);
 	assert.strictEqual(error.code, 'ERR_NCD_NOT_CONNECTED');
-	assert.strictEqual(tcp._emitter.listenerCount('ready'), listeners, 'no listener left behind');
+	assert.strictEqual(tcp._emitter.listenerCount('comms_status'), listeners, 'no listener left behind');
 	assert.strictEqual(tcp.tout, null, 'no re-dial was scheduled');
 	assert.strictEqual(tcp.client, undefined, 'no socket was created');
 	assert.strictEqual(tcp.write([4, 5, 6]), false, 'no callback is fine');
 
 	const connection = srv.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	const [socket] = await connection;
 	await ready;
@@ -81,7 +81,7 @@ test('write() on a connected socket delivers the bytes', async (t) => {
 	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0 });
 	t.after(() => tcp.close());
 	const connection = srv.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	const [socket] = await connection;
 	await ready;
@@ -99,10 +99,9 @@ async function connected(t, delay = 30){
 	tcp.tcpReconnectTime = delay;
 	t.after(() => tcp.close());
 	const events = [];
-	tcp.on('ready', () => events.push('ready'));
-	tcp.on('closed_comms', () => events.push('closed_comms'));
+	track(tcp, events);
 	const connection = srv.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	const [socket] = await connection;
 	await ready;
@@ -110,30 +109,30 @@ async function connected(t, delay = 30){
 }
 
 // RC-003: a close that carries no error was ignored, leaving _available true on a dead socket.
-test('a clean close by the far end is a drop: closed_comms, then a re-dial', async (t) => {
+test('a clean close by the far end is a drop, then a re-dial', async (t) => {
 	quiet(t);
 	const { srv, tcp, socket, events } = await connected(t);
-	const closed = next(tcp, 'closed_comms');
+	const closed = dropped(tcp);
 	const again = srv.connection();
 	socket.end();
 	await closed;
 	assert.strictEqual(tcp._available, false);
 	await again;
-	await next(tcp, 'ready');
+	await up(tcp);
 	assert.strictEqual(tcp._available, true);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
 	assert.strictEqual(srv.sockets.length, 2);
 });
 
 test('a close that carries an error is still a drop', async (t) => {
 	quiet(t);
 	const { srv, tcp, socket } = await connected(t);
-	const closed = next(tcp, 'closed_comms');
+	const closed = dropped(tcp);
 	const again = srv.connection();
 	socket.resetAndDestroy();
 	await closed;
 	await again;
-	await next(tcp, 'ready');
+	await up(tcp);
 	assert.strictEqual(tcp._available, true);
 });
 
@@ -141,24 +140,24 @@ test('the close of a socket that setupClient() replaced is not a drop', async (t
 	quiet(t);
 	const { srv, tcp, events } = await connected(t);
 	const again = srv.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	await again;
 	await ready;
 	await wait(150); // five reconnect delays: a re-dial loop would show as more connections
 	assert.strictEqual(srv.sockets.length, 2, 'one connection per setupClient() call');
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:replaced', 'connected:opened']);
 	assert.strictEqual(tcp._available, true);
 });
 
-test('close() is deliberate: no closed_comms and no re-dial', async (t) => {
+test('close() is deliberate: stopped, not a drop, and no re-dial', async (t) => {
 	quiet(t);
 	const { srv, tcp, events } = await connected(t);
 	tcp.close();
 	await wait(150);
 	assert.strictEqual(tcp._available, false);
 	assert.strictEqual(srv.sockets.length, 1);
-	assert.deepStrictEqual(events, ['ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'stopped:closed']);
 });
 
 // What Atrium does to point the link at another modem (radiolink.js apply, linkwatch.js redial).
@@ -171,22 +170,22 @@ test('destroying the socket from outside and calling reconnect() ends in one new
 	if(tcp.tout){ clearTimeout(tcp.tout); tcp.tout = null; }
 	tcp.reconnect();
 	await again;
-	await next(tcp, 'ready');
+	await up(tcp);
 	await wait(150);
 	assert.strictEqual(srv.sockets.length, 2);
 	assert.strictEqual(tcp._available, true);
 });
 
 // The reconnect contract (RC-030 and the rulings in the rebuild plan).
-test('reconnect() on an open link closes it and re-dials after the delay, without closed_comms', async (t) => {
+test('reconnect() on an open link closes it and re-dials after the delay', async (t) => {
 	quiet(t);
 	const { srv, tcp, events } = await connected(t);
 	const again = srv.connection();
 	tcp.reconnect();
 	assert.strictEqual(tcp._available, false);
 	await again;
-	await next(tcp, 'ready');
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	await up(tcp);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:reconnect', 'connected:opened']);
 	assert.strictEqual(srv.sockets.length, 2);
 });
 
@@ -198,7 +197,7 @@ test('reconnect() while a re-dial is pending does not stack another', async (t) 
 	tcp.reconnect();
 	tcp.reconnect();
 	await again;
-	await next(tcp, 'ready');
+	await up(tcp);
 	await wait(150);
 	assert.strictEqual(srv.sockets.length, 2);
 });
@@ -210,7 +209,7 @@ test('close() stops a dial that is still in flight', async (t) => {
 	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0 });
 	tcp.tcpReconnectTime = 30;
 	var readies = 0;
-	tcp.on('ready', () => readies++);
+	tcp.on('comms_status', (s) => { if(s.status == 'connected') readies++; });
 	tcp.setupClient();
 	tcp.close();
 	await wait(150);
@@ -230,7 +229,7 @@ test('after close(), reconnect() does nothing until setupClient() is called', as
 	assert.strictEqual(tcp._available, false);
 
 	const again = srv.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	await again;
 	await ready;
@@ -256,9 +255,9 @@ test('close() cancels the retry loop of a link that cannot connect', async (t) =
 	assert.strictEqual(tcp.tout, null);
 });
 
-// RC-040: closed_comms means a link that was up went down. A dial that fails is reported by
-// transport_error, with the error, and never by closed_comms.
-test('a link that never connects emits transport_error per attempt and no closed_comms', async (t) => {
+// RC-040: a drop means a link that was up went down. A dial that fails is reported by
+// transport_error, with the error, and never as a drop.
+test('a link that never connects emits transport_error per attempt and never reads as dropped', async (t) => {
 	quiet(t);
 	const srv = await server();
 	const port = srv.port;
@@ -268,7 +267,7 @@ test('a link that never connects emits transport_error per attempt and no closed
 	const errors = [];
 	var drops = 0;
 	tcp.on('transport_error', (err) => errors.push(err));
-	tcp.on('closed_comms', () => drops++);
+	tcp.on('comms_status', (s) => { if(s.reason == 'dropped') drops++; });
 	tcp.setupClient();
 	await wait(100);
 	assert.ok(errors.length >= 2, 'one per failed dial');
@@ -276,14 +275,14 @@ test('a link that never connects emits transport_error per attempt and no closed
 	assert.strictEqual(drops, 0);
 });
 
-test('an outage emits closed_comms once, then transport_error for each failed re-dial', async (t) => {
+test('an outage is one change to disconnected, then transport_error for each failed re-dial', async (t) => {
 	quiet(t);
 	const { srv, tcp, events } = await connected(t, 20);
 	const errors = [];
 	tcp.on('transport_error', (err) => errors.push(err));
 	await srv.stop(); // drops the link and stops listening
 	await wait(120);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped']);
 	assert.ok(errors.length >= 2, 'the re-dials were refused');
 	assert.strictEqual(errors[errors.length - 1].code, 'ECONNREFUSED');
 });
@@ -302,7 +301,7 @@ test('no transport_error after close()', async (t) => {
 	assert.strictEqual(failures, 0);
 });
 
-test('the inactivity timeout closes and re-dials at once, without closed_comms', async (t) => {
+test('the inactivity timeout closes and re-dials at once', async (t) => {
 	quiet(t);
 	const srv = await server();
 	t.after(() => srv.stop());
@@ -310,15 +309,14 @@ test('the inactivity timeout closes and re-dials at once, without closed_comms',
 	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0.05, reconnectMs: 5000 });
 	t.after(() => tcp.close());
 	const events = [];
-	tcp.on('ready', () => events.push('ready'));
-	tcp.on('closed_comms', () => events.push('closed_comms'));
+	track(tcp, events);
 	tcp.on('transport_error', () => events.push('transport_error'));
 	tcp.setupClient();
-	await next(tcp, 'ready');
+	await up(tcp);
 	const started = Date.now();
-	await next(tcp, 'ready', 500); // 50 ms of silence, then connected again
+	await up(tcp, 500); // 50 ms of silence, then connected again
 	assert.ok(Date.now() - started < 400, 'no reconnectMs wait');
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:inactivity', 'connected:opened']);
 	assert.ok(srv.sockets.length >= 2);
 	assert.strictEqual(tcp.tout, null);
 });
@@ -414,7 +412,7 @@ test('the keepalive options are applied to the socket', async (t) => {
 	t.after(() => srv.stop());
 	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0, keepAliveInitialDelayMs: 4000 });
 	t.after(() => tcp.close());
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	await ready;
 	assert.deepStrictEqual(calls, [[true, 4000]]);
@@ -452,18 +450,18 @@ test('the crypto argument and setCrypto() are gone', () => {
 });
 
 // RC-035, TCP side: close() from a listener already stopped the re-dial, but left a timer in `tout`.
-test('close() from inside a closed_comms listener holds and leaves no retry handle', async (t) => {
+test('close() from inside a status listener holds and leaves no retry handle', async (t) => {
 	quiet(t);
 	const { srv, tcp, socket, events } = await connected(t);
-	tcp.on('closed_comms', () => tcp.close());
-	const closed = next(tcp, 'closed_comms');
+	tcp.on('comms_status', (s) => { if(s.reason == 'dropped') tcp.close(); });
+	const closed = dropped(tcp);
 	socket.end();
 	await closed;
 	assert.strictEqual(tcp.tout, null, 'no re-dial pending');
 	await wait(150);
 	assert.strictEqual(srv.sockets.length, 1);
 	assert.strictEqual(tcp._available, false);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'stopped:closed']);
 });
 
 // RC-037: a delay too large for a timer is clamped by Node to 1 ms.
@@ -496,7 +494,7 @@ test('setupClient() accepts a port given as a numeric string', async (t) => {
 	t.after(() => srv.stop());
 	const tcp = new NcdTCP('127.0.0.1', String(srv.port), { inactivityTimeoutSec: 0 });
 	t.after(() => tcp.close());
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	await ready;
 	assert.strictEqual(tcp._available, true);
@@ -534,17 +532,17 @@ test('reconnect() with no address does not throw from the retry timer, and goes 
 	assert.strictEqual(dials, 1);
 });
 
-test('an address cleared while the link is up: the next drop does not throw, the transport goes idle', async (t) => {
+test('an address cleared while the link is up: the next drop does not throw, the transport stops', async (t) => {
 	quiet(t);
 	const { srv, tcp, socket, events } = await connected(t);
 	tcp.port = null;
-	const closed = next(tcp, 'closed_comms');
+	const closed = dropped(tcp);
 	socket.end();
 	await closed;
 	await wait(150);
 	assert.strictEqual(srv.sockets.length, 1);
 	assert.strictEqual(tcp.tout, null);
-	assert.deepStrictEqual(events, ['ready', 'closed_comms']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'stopped:no_address']);
 });
 
 test('available says whether the link is up, and cannot be assigned', async (t) => {
@@ -574,7 +572,7 @@ test('a dial that gets no answer is given up after connectTimeoutMs and retried'
 	const errors = [];
 	var drops = 0;
 	tcp.on('transport_error', (err) => errors.push(err));
-	tcp.on('closed_comms', () => drops++);
+	tcp.on('comms_status', (s) => { if(s.reason == 'dropped') drops++; });
 	tcp.setupClient();
 	await wait(20);
 	assert.strictEqual(errors.length, 0, 'not before the timeout');
@@ -613,7 +611,7 @@ test('a connect that succeeds in time is not reported', async (t) => {
 	t.after(() => tcp.close());
 	var errors = 0;
 	tcp.on('transport_error', () => errors++);
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.setupClient();
 	await ready;
 	await wait(80);
@@ -629,20 +627,20 @@ test('inactivityTimeoutSec and connectTimeoutMs refuse a value no timer can take
 	new NcdTCP('h', 1, { inactivityTimeoutSec: 2147483, connectTimeoutMs: 0 });
 });
 
-test('retarget() moves the link to another address at once, without closed_comms', async (t) => {
+test('retarget() moves the link to another address at once', async (t) => {
 	const { tcp, socket, events } = await connected(t);
 	const other = await server();
 	t.after(() => other.stop());
 	const gone = new Promise((done) => socket.on('close', done));
 	const connection = other.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.retarget('127.0.0.1', other.port);
 	assert.strictEqual(tcp.available, false, 'down until the new link is up');
 	const [second] = await connection;
 	await ready;
 	await gone;
 	assert.strictEqual(tcp.port, other.port);
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:retarget', 'connected:opened']);
 	const got = new Promise((done) => second.on('data', done));
 	assert.strictEqual(tcp.write([1, 2, 3]), true);
 	assert.deepStrictEqual(Array.from(await got), [1, 2, 3]);
@@ -651,11 +649,11 @@ test('retarget() moves the link to another address at once, without closed_comms
 test('retarget() keeps the options it is not given and takes the ones it is', async (t) => {
 	const { srv, tcp } = await connected(t);
 	const before = { reconnect: tcp.tcpReconnectTime, inactive: tcp.inactive_timeout, connect: tcp.connectTimeoutMs };
-	var ready = next(tcp, 'ready');
+	var ready = up(tcp);
 	tcp.retarget('127.0.0.1', srv.port);
 	await ready;
 	assert.deepStrictEqual({ reconnect: tcp.tcpReconnectTime, inactive: tcp.inactive_timeout, connect: tcp.connectTimeoutMs }, before);
-	ready = next(tcp, 'ready');
+	ready = up(tcp);
 	tcp.retarget('127.0.0.1', srv.port, { reconnectMs: 75, connectTimeoutMs: undefined });
 	await ready;
 	assert.strictEqual(tcp.tcpReconnectTime, 75);
@@ -674,7 +672,7 @@ test('retarget() refuses a bad address or option and leaves the link up', async 
 	assert.strictEqual(tcp.port, srv.port);
 	assert.strictEqual(tcp.available, true);
 	await wait(30);
-	assert.deepStrictEqual(events, ['ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened']);
 });
 
 test('retarget() opens a closed transport and cancels a pending retry', async (t) => {
@@ -684,20 +682,20 @@ test('retarget() opens a closed transport and cancels a pending retry', async (t
 	const tcp = new NcdTCP('127.0.0.1', 1, { inactivityTimeoutSec: 0, reconnectMs: 40 });
 	t.after(() => tcp.close());
 	var drops = 0;
-	tcp.on('closed_comms', () => drops++);
+	tcp.on('comms_status', (s) => { if(s.reason == 'dropped') drops++; });
 	const failed = next(tcp, 'transport_error');
 	tcp.setupClient();
 	await failed;
 	await wait(5);
 	assert.notStrictEqual(tcp.tout, null, 'a retry is pending');
-	var ready = next(tcp, 'ready');
+	var ready = up(tcp);
 	tcp.retarget('127.0.0.1', srv.port);
 	assert.strictEqual(tcp.tout, null);
 	await ready;
 	await wait(80);
 	assert.strictEqual(srv.sockets.length, 1, 'the cancelled retry did not dial again');
 	await new Promise((done) => tcp.close(done));
-	ready = next(tcp, 'ready');
+	ready = up(tcp);
 	tcp.retarget('127.0.0.1', srv.port);
 	await ready;
 	assert.strictEqual(tcp.available, true);
@@ -713,7 +711,7 @@ test('a parser stays attached across retarget()', async (t) => {
 	const other = await server();
 	t.after(() => other.stop());
 	const connection = other.connection();
-	const ready = next(tcp, 'ready');
+	const ready = up(tcp);
 	tcp.retarget('127.0.0.1', other.port);
 	const [second] = await connection;
 	await ready;
@@ -727,7 +725,7 @@ test('a parser stays attached across retarget()', async (t) => {
 test('setupClient() on a link that is up reads as down until the replacement connects', async (t) => {
 	quiet(t);
 	const { srv, tcp, events } = await connected(t);
-	var ready = next(tcp, 'ready');
+	var ready = up(tcp);
 	tcp.setupClient();
 	assert.strictEqual(tcp.available, false);
 	assert.strictEqual(tcp.write([1]), false, 'a write in the gap is refused');
@@ -742,7 +740,7 @@ test('setupClient() on a link that is up reads as down until the replacement con
 	await failed;
 	await wait(20);
 	assert.strictEqual(tcp.available, false);
-	assert.deepStrictEqual(events, ['ready', 'ready']);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:replaced', 'connected:opened', 'disconnected:replaced']);
 	assert.strictEqual(errors[0], 'ECONNREFUSED');
 	tcp.port = srv.port;
 });
@@ -758,12 +756,13 @@ test('a retry or a drop with no usable address reports transport_error and goes 
 
 	const { tcp, socket } = await connected(t);
 	const events = [];
-	tcp.on('closed_comms', () => events.push('closed_comms'));
+	track(tcp, events);
 	tcp.on('transport_error', (err) => events.push(err.code));
 	tcp.port = null;
 	socket.end();
 	await wait(120);
-	assert.deepStrictEqual(events, ['closed_comms', 'ERR_NCD_NO_ADDRESS']);
+	assert.deepStrictEqual(events, ['disconnected:dropped', 'stopped:no_address', 'ERR_NCD_NO_ADDRESS']);
+	assert.strictEqual(tcp.status, 'stopped');
 });
 
 test('the TCP transport writes nothing to console.log', async (t) => {
@@ -779,11 +778,81 @@ test('the TCP transport writes nothing to console.log', async (t) => {
 	const failed = next(tcp, 'transport_error');
 	tcp.setupClient();
 	await failed;
-	var ready = next(tcp, 'ready');
+	var ready = up(tcp);
 	tcp.retarget('127.0.0.1', srv.port);
 	await ready;
-	await next(tcp, 'ready', 500); // the inactivity timeout re-dialled
+	await up(tcp, 500); // the inactivity timeout re-dialled
 	srv.sockets.forEach((s) => s.destroy());
-	await next(tcp, 'closed_comms');
+	await dropped(tcp);
 	assert.deepStrictEqual(lines, []);
+});
+
+// comms_status: the state of the link, emitted on every change.
+test('a new transport reads init, and its status follows the link from there', async (t) => {
+	const srv = await server();
+	t.after(() => srv.stop());
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0 });
+	const events = track(tcp, []);
+	assert.strictEqual(tcp.status, 'init');
+	const ready = up(tcp);
+	tcp.setupClient();
+	assert.strictEqual(tcp.status, 'disconnected');
+	await ready;
+	assert.strictEqual(tcp.status, 'connected');
+	await new Promise((done) => tcp.close(done));
+	assert.strictEqual(tcp.status, 'stopped');
+	const again = up(tcp);
+	tcp.setupClient();
+	await again;
+	tcp.close();
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'stopped:closed',
+		'disconnected:starting', 'connected:opened', 'stopped:closed']);
+	assert.throws(() => { tcp.status = 'init'; }, TypeError);
+});
+
+test('retries that keep failing are one change to disconnected, with a notice per retry', async (t) => {
+	const tcp = new NcdTCP('127.0.0.1', 1, { inactivityTimeoutSec: 0, reconnectMs: 25 });
+	const events = track(tcp, []);
+	const notices = [];
+	tcp.on('transport_comms_notice', (n) => notices.push(n));
+	var errors = 0;
+	tcp.on('transport_error', () => errors++);
+	tcp.setupClient();
+	await wait(120);
+	tcp.close();
+	assert.ok(errors >= 3);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'stopped:closed']);
+	assert.ok(notices.length >= 3);
+	assert.deepStrictEqual(notices[0], { notice: 'retry_scheduled', delayMs: 25 });
+});
+
+test('the inactivity timeout is announced as a notice before the link is replaced', async (t) => {
+	const srv = await server();
+	t.after(() => srv.stop());
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { inactivityTimeoutSec: 0.05, reconnectMs: 5000 });
+	t.after(() => tcp.close());
+	const order = [];
+	tcp.on('transport_comms_notice', (n) => order.push(n.notice + ':' + n.seconds));
+	tcp.on('comms_status', (s) => order.push(s.status + ':' + s.reason));
+	tcp.setupClient();
+	await up(tcp);
+	await up(tcp, 500);
+	assert.deepStrictEqual(order, ['disconnected:starting', 'connected:opened',
+		'inactivity_timeout:0.05', 'disconnected:inactivity', 'connected:opened']);
+});
+
+test('ready and closed_comms are gone, and close() on a new transport reads stopped', async (t) => {
+	const { tcp, socket } = await connected(t);
+	const old = [];
+	tcp.on('ready', () => old.push('ready'));
+	tcp.on('closed_comms', () => old.push('closed_comms'));
+	const back = up(tcp);
+	socket.end();
+	await back;
+	assert.deepStrictEqual(old, []);
+	const fresh = new NcdTCP('127.0.0.1', 1);
+	const seen = track(fresh, []);
+	fresh.reconnect();
+	fresh.close();
+	assert.deepStrictEqual(seen, ['disconnected:starting', 'stopped:closed']);
 });
