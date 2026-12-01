@@ -18,15 +18,15 @@ Module._load = function(request, ...rest){
 const test = require('node:test');
 const assert = require('node:assert');
 const NcdSerial = require('../lib/transport/NcdSerial.js');
-const { up, track, wait } = require('./helpers/util');
+const { up, track, wait, nextUncaught, nextStatus } = require('./helpers/util');
 
 test.beforeEach(() => {
 	MockBinding.reset();
 	MockBinding.createPort('/dev/ttyMOCK');
 });
 
-async function opened(){
-	const serial = new NcdSerial('/dev/ttyMOCK', 115200, { reconnectMs: 2000 });
+async function opened(reconnectMs = 2000){
+	const serial = new NcdSerial('/dev/ttyMOCK', 115200, { reconnectMs: reconnectMs });
 	const events = track(serial, []);
 	const notices = [];
 	serial.on('transport_comms_notice', (n) => notices.push(n.notice));
@@ -97,4 +97,87 @@ test('a port another handle has locked reports each failed open, with ERR_NCD_OP
 	assert.strictEqual(second.status.error.message, 'Port is locked cannot open');
 	second.close();
 	await new Promise((done) => serial.close(done));
+});
+
+// Findings of the third fresh-context review (2026-12-01).
+// Makes the binding's close take `ms`, as a native close does, or never finish when `ms` is null.
+function slowClose(serial, ms){
+	const binding = serial.serial.port;
+	const close = binding.close.bind(binding);
+	binding.close = () => ms === null ? new Promise(() => {}) : new Promise((done) => setTimeout(done, ms)).then(close);
+}
+
+// serialport reads inside a promise. An exception thrown into it from a data listener stopped
+// the port from reading for good, while it still read as open.
+test('a data listener that throws does not stop the port from reading', async () => {
+	const { serial } = await opened();
+	const seen = [];
+	serial.on('data', (b) => { seen.push(b); if(b == 2) throw new Error('data listener failed'); });
+	const uncaught = nextUncaught();
+	serial.serial.port.emitData(Buffer.from([1, 2, 3]));
+	assert.match((await uncaught).message, /data listener failed/);
+	serial.serial.port.emitData(Buffer.from([10, 11]));
+	await wait(10);
+	serial.serial.port.emitData(Buffer.from([12]));
+	await wait(10);
+	assert.deepStrictEqual(seen, [1, 2, 3, 10, 11, 12]);
+	assert.strictEqual(serial.available, true);
+	await new Promise((done) => serial.close(done));
+});
+
+test('retarget() on an open port with a slow close waits for it: no failed open', async () => {
+	const { serial, events } = await opened();
+	slowClose(serial, 15);
+	const back = up(serial, 500);
+	serial.retarget('/dev/ttyMOCK', 9600);
+	await back;
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:retarget', 'connected:opened']);
+	assert.strictEqual(serial.serial.baudRate, 9600);
+	await new Promise((done) => serial.close(done));
+});
+
+test('setupSerial() on an open port, and from inside a drop listener, waits for the old port too', async () => {
+	const { serial, events } = await opened();
+	slowClose(serial, 15);
+	var back = up(serial, 500);
+	serial.setupSerial();
+	await back;
+	var took = false;
+	serial.on('comms_status', (s) => { if(s.reason == 'dropped' && !took){ took = true; serial.setupSerial(); } });
+	failWrites(serial, 15);
+	back = up(serial, 500);
+	serial.write([1]);
+	await back;
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:replaced', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'connected:opened']);
+	await new Promise((done) => serial.close(done));
+});
+
+test('close() while a replacement is waiting for the old port: it is never opened, and close(cb) calls back', async () => {
+	const { serial, events } = await opened();
+	slowClose(serial, 15);
+	serial.retarget('/dev/ttyMOCK', 9600);
+	const waiting = serial.serial;
+	await new Promise((done) => serial.close(done));
+	await wait(40);
+	assert.strictEqual(waiting.isOpen, false);
+	assert.strictEqual(waiting.opening, false);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:retarget', 'stopped:closed']);
+});
+
+test('a close of the transport\'s own that never returns is given up on after reconnectMs', async () => {
+	const { serial, events } = await opened(60);
+	slowClose(serial, null);
+	const failed = nextStatus(serial, 'disconnected', 'dropped', 500);
+	// An error on a port serialport is not closing itself: the transport closes it.
+	serial.serial.emit('error', new Error('some stream error'));
+	await failed;
+	await wait(30);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR'], 'still waiting for the close');
+	await wait(80);
+	assert.strictEqual(events[3], 'fail:ERR_NCD_OPEN_FAILED', 'a reopen was attempted once the close was given up on');
+	assert.notStrictEqual(serial.tout, null, 'and the usual retries follow');
+	var called = false;
+	serial.close(() => { called = true; });
+	await wait(10);
+	assert.strictEqual(called, true, 'close(cb) is not held either');
 });

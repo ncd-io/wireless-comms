@@ -359,7 +359,9 @@ test('a retry that finds no address discards a dial still in flight', async (t) 
 	const tcp = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0, connectTimeoutMs: 0, reconnectMs: 20 });
 	t.after(() => tcp.close());
 	tcp.setupClient();
-	tcp.reconnect();
+	// reconnect() no longer schedules over a dial in flight, so the timer is set directly: the
+	// check in it is a second line of defence.
+	tcp._schedule();
 	tcp.host = '';
 	await wait(50);
 	assert.strictEqual(tcp.status.state, 'stopped');
@@ -589,8 +591,10 @@ test('a listener that throws does not cost the rest of the received chunk', asyn
 	const { tcp } = await connected(t);
 	const seen = [];
 	tcp.on('data', (b) => { seen.push(b); if(b == 1) throw new Error('listener failed'); });
-	assert.throws(() => tcp.client.emit('data', Buffer.from([1, 2, 3])), /listener failed/);
+	const uncaught = nextUncaught();
+	assert.doesNotThrow(() => tcp.client.emit('data', Buffer.from([1, 2, 3])), 'nothing is thrown into the socket');
 	assert.deepStrictEqual(seen, [1, 2, 3]);
+	assert.match((await uncaught).message, /listener failed/);
 });
 
 test('a dial that gets no answer is given up after connectTimeoutMs and retried', async (t) => {
@@ -1149,9 +1153,12 @@ test('every data listener gets every byte, whatever the one before it does', asy
 	const first = [], second = [];
 	tcp.on('data', (b) => { first.push(b); if(b != 2) throw new Error('data listener failed on ' + b); });
 	tcp.on('data', (b) => second.push(b));
-	assert.throws(() => tcp.client.emit('data', Buffer.from([1, 2, 3])), /failed on 1/, 'the first error, once, after the chunk');
+	const uncaught = nextUncaught();
+	tcp.client.emit('data', Buffer.from([1, 2, 3]));
 	assert.deepStrictEqual(first, [1, 2, 3]);
 	assert.deepStrictEqual(second, [1, 2, 3]);
+	assert.match((await uncaught).message, /failed on 1/, 'the first error of the chunk, once, on the next tick');
+	await wait(10); // a second uncaught exception here would fail the test
 });
 
 // There is no flag for it: a failed attempt is an emit with an error whose state is the one seen
@@ -1179,4 +1186,67 @@ test('a failed attempt can be told from a drop by comparing the state with the l
 		'reason or target disconnected:retarget',
 		'state stopped:closed'
 	]);
+});
+
+// Findings of the third fresh-context review (2026-12-01).
+test('a listener that calls close() inside a drop does not reverse the order for the listeners after it', async (t) => {
+	const { tcp, socket } = await connected(t, 5000);
+	const first = [], second = [];
+	tcp.on('comms_status', (s) => { first.push(s.state + ':' + s.reason); if(s.reason == 'dropped') tcp.close(); });
+	tcp.on('comms_status', (s) => second.push(s.state + ':' + s.reason + ' while ' + tcp.status.state));
+	socket.end();
+	await wait(50);
+	assert.deepStrictEqual(first, ['disconnected:dropped', 'stopped:closed']);
+	assert.deepStrictEqual(second, ['disconnected:dropped while stopped', 'stopped:closed while stopped'], 'in order, ending on the real state');
+});
+
+test('a notice and a status emitted from inside a listener keep their order for every listener', async (t) => {
+	const { tcp } = await connected(t, 5000);
+	const second = [];
+	var done = false;
+	tcp.on('comms_status', (s) => { if(!done && s.state == 'disconnected'){ done = true; tcp.retarget('127.0.0.1', 1); } });
+	tcp.on('comms_status', (s) => second.push(s.state + ':' + s.reason + ' ' + s.target.port));
+	tcp.on('transport_comms_notice', (n) => second.push(n.notice));
+	const port = tcp.port;
+	tcp.reconnect();
+	assert.deepStrictEqual(second, ['disconnected:reconnect ' + port, 'disconnected:retarget 1']);
+});
+
+test('reconnect() while a dial is in flight leaves that dial to report', async (t) => {
+	const net = require('net');
+	const dials = [];
+	t.mock.method(net.Socket.prototype, 'connect', function(){ dials.push(this); return this; });
+	const tcp = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0, connectTimeoutMs: 150, reconnectMs: 30 });
+	t.after(() => tcp.close());
+	const events = track(tcp, []);
+	const notices = [];
+	tcp.on('transport_comms_notice', (n) => notices.push(n.notice));
+	tcp.setupClient();
+	for(var i = 0; i < 3; i++){
+		await wait(35);
+		tcp.reconnect();
+	}
+	assert.strictEqual(dials.length, 1, 'the dial was not replaced');
+	assert.strictEqual(tcp.tout, null, 'and nothing was scheduled over it');
+	assert.deepStrictEqual(notices, []);
+	await wait(80);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'fail:ERR_NCD_CONNECT_TIMEOUT'], 'its own timeout reported');
+});
+
+test('setupClient() on a link that is down cancels the retry that was pending', async (t) => {
+	const tcp = new NcdTCP('127.0.0.1', 1, { inactivityTimeoutSec: 0, connectTimeoutMs: 400, reconnectMs: 60 });
+	t.after(() => tcp.close());
+	tcp.setupClient();
+	await nextError(tcp);
+	await wait(5);
+	assert.notStrictEqual(tcp.tout, null, 'a retry is pending after the refused dial');
+	const net = require('net');
+	const dials = [];
+	t.mock.method(net.Socket.prototype, 'connect', function(){ dials.push(this); return this; });
+	tcp.host = '10.0.0.25';
+	tcp.setupClient();
+	assert.strictEqual(tcp.tout, null);
+	await wait(120);
+	assert.strictEqual(dials.length, 1, 'the new dial was not replaced by the old retry');
+	assert.strictEqual(dials[0].destroyed, false);
 });

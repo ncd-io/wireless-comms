@@ -179,7 +179,7 @@ full, and `transport.status` returns the same object at any time:
 
 ```js
 {
-  state:      'disconnected',   // 'disconnected' | 'connected' | 'stopped'
+  state:      'disconnected',   // 'disconnected' | 'connected' | 'stopped' ('init' from the getter only)
   reason:     'dropped',        // why: set by the last change
   stateSince: 1764612345678,    // Date.now() when the transport entered this state
   error: {                      // the failure this emit reports, or null
@@ -308,21 +308,27 @@ not know. They are meant to be written to a log:
 transport.on('transport_comms_notice', (n) => log.debug('wireless-comms', n));
 ```
 
-### Listeners that throw
+### Listeners that throw, and listeners that call back
 
 A listener that throws stops neither the listeners after it nor what the transport does next.
 
 - **`comms_status` and `transport_comms_notice`:** every listener is called, the transport carries
   on (a retry is still scheduled, a quiet link is still replaced), and each exception is thrown
-  again on the next tick, where it is an uncaught exception.
-- **`data`:** every listener gets every byte of the chunk, and the first error is thrown once the
-  chunk is done. The same holds for a listener on a parser event, since the parser runs inside the
-  transport's `data` event.
+  again on the next tick.
+- **`data`:** every listener gets every byte of the chunk, the port or socket keeps reading, and
+  the first exception of the chunk is thrown again on the next tick. The same holds for a listener
+  on a parser event, since the parser runs inside the transport's `data` event.
 
-This means an exception from a `comms_status` or notice listener never reaches the code that
-called `setupSerial()`, `setupClient()`, `close()`, `retarget()` or `reconnect()`, even when the
-emit happened inside that call. A process with no `uncaughtException` handler exits on such a bug,
-as it does for any listener that throws from a socket or timer callback.
+In every case the exception arrives as an uncaught exception, never in the code that called
+`setupSerial()`, `setupClient()`, `close()`, `retarget()` or `reconnect()`, even when the emit
+happened inside that call. A process with no `uncaughtException` handler exits on such a bug, as
+it does for any listener that throws from a socket or timer callback.
+
+A listener may call back into the transport: `close()`, `reconnect()`, `retarget()`,
+`setupSerial()` or `setupClient()`. Events still reach every listener in the order they happened.
+What the call emits is delivered after the event being handled has reached all its listeners, so a
+listener registered later sees, for example, `dropped` and then `closed`, not the reverse. While
+that earlier event is still being delivered, `transport.status` already reads the newer state.
 
 **The library writes nothing to the console.** Everything it has to report goes out as an event
 (`comms_status`, `transport_comms_notice`, `protocol_comms_notice`) or as a rejected promise. A
@@ -334,14 +340,14 @@ retries until the link is up. A consumer does not need to call anything to recov
 failure: a retry is already pending. After a drop serial makes one attempt at once and then one every
 `reconnectMs`; TCP makes one every `reconnectMs`. When a drop is a write failure, `serialport` is still closing the
 port as it reports it; the transport reopens as soon as that close has finished, since an open that
-overtakes it finds the device locked.
+overtakes it finds the device locked. A retry never replaces an attempt that is still in flight.
 
 | Call | Effect |
 |---|---|
-| `setupSerial()`, `setupClient()` | Opens the link. Called on a transport that already has one, replaces it: the status is `disconnected` (`replaced`), and writes are refused, until it is `connected` again |
+| `setupSerial()`, `setupClient()` | Opens the link, cancelling any retry that was pending. Called on a transport that already has one, replaces it: the status is `disconnected` (`replaced`), and writes are refused, until it is `connected` again |
 | `write(bytes, cb)` | Sends an array of bytes or a `Buffer`. See below |
 | `retarget(...)` | Points the transport at another address and opens it at once. See below |
-| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, makes sure one attempt is pending and emits nothing. A live link goes to `disconnected` (`reconnect`); a transport that was never started, or is `stopped` for `no_address`, to `disconnected` (`starting`) |
+| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, makes sure an attempt is pending or in flight, and emits nothing: an attempt already in flight is left to succeed or to report its failure. A live link goes to `disconnected` (`reconnect`); a transport that was never started, or is `stopped` for `no_address`, to `disconnected` (`starting`) |
 | `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. The status becomes `stopped` (`closed`). `cb`, if given, is called with no arguments once the link is down. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. May be called from a `comms_status` listener to stop the automatic retry |
 | `on(event, fn)`, `removeListener(event, fn)` | Attach and detach listeners |
 | `NcdSerial.list()` | Static. Resolves with the serial ports `serialport` reports |
@@ -384,10 +390,10 @@ older code used, reads the same value. Neither can be written: an assignment to 
 `_available` throws a `TypeError` in strict code (any class body or ES module) and does nothing
 elsewhere. To take a link down, call `reconnect()`, `retarget()` or `close()`.
 
-**Reopening after `close()`.** Wait for the `close(cb)` callback before calling `setupSerial()`
-again. A serial port reopened while the old one is still closing can fail with a lock error and
-come up one `reconnectMs` later. On the Linux gateway this was tested on, reopening at once
-succeeded every time, so treat the callback as the safe form, not a requirement.
+**Reopening a serial port.** A port that has just been closed holds the device for a moment
+longer. `setupSerial()` and `retarget()` wait for the port they replace to let go before they open
+the next one, so they may be called straight after `close()`, or on a port that is open, without a
+lock error. If that close never finishes, they stop waiting after `reconnectMs`.
 
 **Listing ports.** `NcdSerial.list()` reports what `serialport` reports. On Linux that needs
 `udevadm` on the system, and it lists only ports with common names (`ttyS`, `ttyUSB`, `ttyACM`,

@@ -406,7 +406,9 @@ test('a retry that finds no path discards a port that is still opening', async (
 	t.mock.timers.enable({ apis: ['setTimeout'] });
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	serial.setupSerial();
-	serial.reconnect();
+	// reconnect() no longer schedules over an open in flight, so the timer is set directly: the
+	// check in it is a second line of defence.
+	serial._schedule();
 	serial.port = undefined;
 	t.mock.timers.tick(5000);
 	assert.strictEqual(serial.status.state, 'stopped');
@@ -525,8 +527,10 @@ test('a listener that throws does not cost the rest of the received chunk', asyn
 	await ready;
 	const seen = [];
 	serial.on('data', (b) => { seen.push(b); if(b == 1) throw new Error('listener failed'); });
-	assert.throws(() => FakeSerialPort.last().simulateData([1, 2, 3]), /listener failed/);
+	const uncaught = nextUncaught();
+	assert.doesNotThrow(() => FakeSerialPort.last().simulateData([1, 2, 3]), 'nothing is thrown into the port');
 	assert.deepStrictEqual(seen, [1, 2, 3]);
+	assert.match((await uncaught).message, /listener failed/);
 	serial.close();
 });
 
@@ -994,9 +998,11 @@ test('every data listener gets every byte, whatever the one before it does', asy
 	const first = [], second = [];
 	serial.on('data', (b) => { first.push(b); if(b != 2) throw new Error('data listener failed on ' + b); });
 	serial.on('data', (b) => second.push(b));
-	assert.throws(() => port.simulateData([1, 2, 3]), /failed on 1/, 'the first error, once, after the chunk');
+	const uncaught = nextUncaught();
+	port.simulateData([1, 2, 3]);
 	assert.deepStrictEqual(first, [1, 2, 3]);
 	assert.deepStrictEqual(second, [1, 2, 3]);
+	assert.match((await uncaught).message, /failed on 1/, 'the first error of the chunk, once, on the next tick');
 	serial.close();
 });
 
@@ -1038,6 +1044,59 @@ test('setupSerial() while a dropped port is still closing takes over: one new po
 	await tick();
 	await tick();
 	assert.strictEqual(FakeSerialPort.instances.length, 2);
+	assert.strictEqual(serial.available, true);
+	serial.close();
+});
+
+// Findings of the third fresh-context review (2026-12-01).
+test('a listener that calls close() inside a drop does not reverse the order for the listeners after it', async () => {
+	const { serial, port } = await opened();
+	const second = [];
+	serial.on('comms_status', (s) => { if(s.reason == 'dropped') serial.close(); });
+	serial.on('comms_status', (s) => second.push(s.state + ':' + s.reason + ' while ' + serial.status.state));
+	port.simulateDrop();
+	await tick();
+	assert.deepStrictEqual(second, ['disconnected:dropped while stopped', 'stopped:closed while stopped']);
+});
+
+test('stopping for no address is reported once, even with a retry pending', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const { serial, events, port } = await opened();
+	serial.on('comms_status', (s) => { if(s.reason == 'dropped') serial.reconnect(); });
+	serial.port = '';
+	port.simulateDrop();
+	await tick();
+	assert.strictEqual(serial.tout, null, 'the retry the listener asked for was cancelled by stopping');
+	t.mock.timers.tick(20000);
+	await tick();
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'stopped:no_address!ERR_NCD_NO_ADDRESS']);
+});
+
+test('reconnect() while the port is opening schedules nothing, and setupSerial() cancels a pending retry', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const notices = [];
+	serial.on('transport_comms_notice', (n) => notices.push(n.notice));
+	serial.setupSerial();
+	serial.reconnect();
+	assert.strictEqual(serial.tout, null);
+	assert.deepStrictEqual(notices, []);
+	await tick();
+	assert.strictEqual(serial.available, true);
+	assert.strictEqual(FakeSerialPort.instances.length, 1);
+
+	FakeSerialPort.failOpen = true;
+	FakeSerialPort.last().simulateDrop();
+	await tick();
+	assert.notStrictEqual(serial.tout, null, 'a retry is pending after the failed reopen');
+	FakeSerialPort.failOpen = false;
+	serial.setupSerial();
+	assert.strictEqual(serial.tout, null);
+	await tick();
+	const count = FakeSerialPort.instances.length;
+	t.mock.timers.tick(20000);
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, count, 'the old retry did not open another port');
 	assert.strictEqual(serial.available, true);
 	serial.close();
 });
