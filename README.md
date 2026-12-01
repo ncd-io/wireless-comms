@@ -336,7 +336,9 @@ consumer that wants a log listens and writes its own; one that does not listen s
 retries until the link is up. A consumer does not need to call anything to recover, and a
 `comms_status` listener has no need to call `setupSerial()`, `setupClient()` or `reconnect()` on a
 failure: a retry is already pending. After a drop serial makes one attempt at once and then one every
-`reconnectMs`; TCP makes one every `reconnectMs`.
+`reconnectMs`; TCP makes one every `reconnectMs`. When a drop is a write failure, `serialport` is still closing the
+port as it reports it; the transport reopens as soon as that close has finished, since an open that
+overtakes it finds the device locked.
 
 | Call | Effect |
 |---|---|
@@ -574,8 +576,9 @@ takes `localTimeoutMs` to resolve.
 npm test
 ```
 
-The tests need no hardware: the serial transport is tested against a stand-in for `serialport`, the
-TCP transport against loopback sockets. They are written for Node 20 and later and have been run
+The tests need no hardware and no native binary: the serial transport is tested against a stand-in
+for `serialport`, and against `serialport`'s own stream class on its mock binding for what only the
+real class shows (a write failure); the TCP transport against loopback sockets. They are written for Node 20 and later and have been run
 on Node 24. The library itself supports Node 16.9 and later; on Node 16 the hardware and fuzz
 scripts below run, and the unit tests do not.
 

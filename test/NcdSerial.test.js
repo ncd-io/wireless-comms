@@ -886,7 +886,11 @@ test('a write failure is one drop with the write error, whatever follows from th
 	serial.on('comms_status', (s) => { if(s.reason == 'dropped') inside.push([serial.available, s.error]); });
 	port.simulateWriteFailure('native');
 	assert.deepStrictEqual(inside, [[false, { code: 'ERR_NCD_LINK_ERROR', message: 'EIO: i/o error, write' }]]);
+	// The old port is still closing: opening now would find the device held.
+	assert.strictEqual(FakeSerialPort.instances.length, 1, 'no reopen until the old port is down');
+	assert.strictEqual(serial.tout, null, 'and no retry timer: it reopens as soon as it can');
 	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 2, 'reopened when the old port finished closing');
 	await tick();
 	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'connected:opened']);
 	assert.deepStrictEqual(notices, [], 'the closes of the old port are ignored');
@@ -993,5 +997,47 @@ test('every data listener gets every byte, whatever the one before it does', asy
 	assert.throws(() => port.simulateData([1, 2, 3]), /failed on 1/, 'the first error, once, after the chunk');
 	assert.deepStrictEqual(first, [1, 2, 3]);
 	assert.deepStrictEqual(second, [1, 2, 3]);
+	serial.close();
+});
+
+test('a port that never finishes closing holds the reopen for reconnectMs, not for good', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const { serial, events, port } = await opened();
+	port.closing = true; // serialport began closing it, and the close never completes
+	port.isOpen = false;
+	port.emit('error', new Error('EIO: i/o error, write'));
+	port.emit('close');
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 1);
+	t.mock.timers.tick(4999);
+	assert.strictEqual(FakeSerialPort.instances.length, 1);
+	t.mock.timers.tick(1);
+	assert.strictEqual(FakeSerialPort.instances.length, 2);
+	await tick();
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'connected:opened']);
+	serial.close();
+});
+
+test('while a dropped port is still closing, close(cb) waits for it and nothing is reopened', async () => {
+	const { serial, events, port } = await opened();
+	port.simulateWriteFailure('native');
+	var called = false;
+	serial.close(() => { called = true; });
+	assert.strictEqual(called, false, 'not before the old port is down');
+	await tick();
+	assert.strictEqual(called, true);
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 1);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'stopped:closed']);
+});
+
+test('setupSerial() while a dropped port is still closing takes over: one new port, not two', async () => {
+	const { serial, port } = await opened();
+	port.simulateWriteFailure('native');
+	serial.setupSerial();
+	await tick();
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 2);
+	assert.strictEqual(serial.available, true);
 	serial.close();
 });

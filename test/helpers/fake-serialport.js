@@ -73,9 +73,14 @@ class FakeSerialPort extends EventEmitter{
 			this.emit('close');
 			return;
 		}
+		// The real module reads as not open, and as closing, until the device is released.
+		this.closing = true;
 		this.emit('error', err);
 		this.emit('close');
-		setImmediate(() => this.emit('close', gone));
+		setImmediate(() => {
+			this.closing = false;
+			this.emit('close', gone);
+		});
 	}
 	simulateData(bytes){
 		this.emit('data', Buffer.from(bytes));
