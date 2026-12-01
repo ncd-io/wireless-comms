@@ -518,9 +518,9 @@ Three properties bound how long a false frame can hold things up:
 
 The timeout counts bytes the parser has processed, not bytes that have arrived. If the process is
 blocked for longer than the timeout, the timer fires before the input that was waiting is read.
-So a timer that fires more than 100 ms late rejects nothing and the frame is watched for one more
+So a timer that fires more than 20 ms late rejects nothing and the frame is watched for one more
 period. The cost is that a real stray start byte seen just before such a stall is held one period
-longer. A stall that ends within 100 ms after the timeout is not recognised: a frame whose first
+longer. A stall that ends within 20 ms after the timeout is not recognised: a frame whose first
 byte was processed alone just before it is still rejected.
 
 Each is checked when it is assigned: a value that is not a number, is negative or is too large
