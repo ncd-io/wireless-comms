@@ -334,6 +334,39 @@ test('the inactivity timeout leaves a dial that is still in flight alone', async
 	assert.strictEqual(dials[0].destroyed, false);
 });
 
+// With reconnectMs shorter than the dial timeout, an inactivity timeout that scheduled a re-dial
+// discarded every dial before its own timeout could report: no failure was ever emitted.
+test('an inactivity timeout shorter than the dial timeout does not hide the dial timeout', async (t) => {
+	const net = require('net');
+	const dials = [];
+	t.mock.method(net.Socket.prototype, 'connect', function(){ dials.push(this); return this; });
+	const tcp = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0.02, connectTimeoutMs: 150, reconnectMs: 30 });
+	t.after(() => tcp.close());
+	const errors = [];
+	tcp.on('transport_error', (err) => errors.push(err.code));
+	tcp.setupClient();
+	await wait(120);
+	assert.strictEqual(dials.length, 1, 'the dial in flight was not replaced');
+	assert.strictEqual(tcp.tout, null, 'and no re-dial was scheduled over it');
+	await wait(60);
+	assert.deepStrictEqual(errors, ['ERR_NCD_CONNECT_TIMEOUT']);
+});
+
+test('a retry that finds no address discards a dial still in flight', async (t) => {
+	const net = require('net');
+	const dials = [];
+	t.mock.method(net.Socket.prototype, 'connect', function(){ dials.push(this); return this; });
+	const tcp = new NcdTCP('10.0.0.25', 2101, { inactivityTimeoutSec: 0, connectTimeoutMs: 0, reconnectMs: 20 });
+	t.after(() => tcp.close());
+	tcp.on('transport_error', () => {});
+	tcp.setupClient();
+	tcp.reconnect();
+	tcp.host = '';
+	await wait(50);
+	assert.strictEqual(tcp.status, 'stopped');
+	assert.strictEqual(dials[0].destroyed, true, 'the dial cannot bring a stopped transport up');
+});
+
 // RC-031: close(cb) never called its callback.
 test('close(cb) calls back once the socket is down', async (t) => {
 	quiet(t);

@@ -402,6 +402,22 @@ test('reconnect() with no path does not throw from the retry timer, and goes idl
 	assert.strictEqual(serial.tout, null);
 });
 
+test('a retry that finds no path discards a port that is still opening', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	serial.on('transport_error', () => {});
+	serial.setupSerial();
+	serial.reconnect();
+	serial.port = undefined;
+	t.mock.timers.tick(5000);
+	assert.strictEqual(serial.status, 'stopped');
+	await tick();
+	await tick();
+	assert.strictEqual(serial.status, 'stopped', 'the open that was in flight does not bring it up');
+	assert.strictEqual(serial.available, false);
+	assert.strictEqual(FakeSerialPort.last().isOpen, false);
+});
+
 test('a path cleared while the port is open: a drop does not throw, the transport stops', async (t) => {
 	quiet(t);
 	const { serial, events, port } = await opened();
