@@ -1,8 +1,10 @@
 // retarget() on a real serial port: the same port at another baud rate and back, a device that
 // does not exist, and back again. A parser stays attached throughout. Sends AT queries only; at
 // 9600 baud the modem sees one of them as noise.
-// Expected: "ready" within a few ms of each retarget to the real port, AT SL answered at 115200
-// and timing out at 9600, transport_error for the missing device, and no 'disconnected:dropped' anywhere.
+// Expected: 'connected:opened' within a few ms of each retarget to the real port, AT SL answered
+// at 115200 and timing out at 9600, 'fail:ERR_NCD_OPEN_FAILED' per attempt for the missing device,
+// and no 'disconnected:dropped' anywhere. The last step retargets while disconnected, which is
+// reported too.
 //
 //   PORT  serial device, default /dev/ttymxc2
 //   WC    directory of the package to test, default this checkout
@@ -11,8 +13,7 @@ const PORT = process.env.PORT || '/dev/ttymxc2';
 const log = console.log; console.log = () => {};
 const t = new comms.NcdSerial(PORT, 115200, { reconnectMs: 1000 }); const digi = new comms.NcdDigiParser(t);
 let s = Date.now(); const ev = []; const rel = () => (Date.now() - s) + 'ms';
-t.on('comms_status', (s) => ev.push(rel() + ' ' + s.status + ':' + s.reason));
-t.on('transport_error', (e) => ev.push(rel() + ' transport_error:' + (e.code || e.message)));
+t.on('comms_status', (s) => ev.push(rel() + ' ' + (s.changed ? s.state + ':' + s.reason : 'fail:' + s.error.code) + (s.target.path != PORT ? ' [' + s.target.path + ']' : '') + (s.target.baudRate != 115200 ? ' [' + s.target.baudRate + ']' : '')));
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
 const at = async () => { try { const r = await digi.send.withTimeout(1000).at_command('SL'); return r.status; } catch (e) { return 'REJECTED ' + (e.error || e); } };
 const step = async (label, fn, ms) => { s = Date.now(); ev.length = 0; fn(); await wait(ms); log(label + ':', ev.join(' | ') || 'no events', '| available', t.available, '| AT SL', await at()); };

@@ -51,15 +51,20 @@ modem.on('receive_packet', (frame) => console.log(frame.mac, frame.data));
 
 var started = false;
 transport.on('comms_status', (s) => {
-	console.log('link is', s.status, '(' + s.reason + ')');
+	// One event carries everything about the link. It also fires for every failed attempt
+	// while the link is down: `changed` is false for those, and `error` says what failed.
+	if(!s.changed){
+		console.log('still', s.state + ':', s.error.code, s.error.message);
+		return;
+	}
+	console.log('link is', s.state, '(' + s.reason + ')', s.error ? s.error.message : '');
 	// `connected` comes again after every reconnect: do one-time setup once.
-	if(s.status != 'connected' || started) return;
+	if(s.state != 'connected' || started) return;
 	started = true;
 	modem.send.at_command('SL')
 		.then((res) => console.log(res.data))
 		.catch((err) => console.log(err.error));
 });
-transport.on('transport_error', (err) => console.log('link problem:', err.message));
 transport.setupSerial();
 ```
 
@@ -100,8 +105,8 @@ if(!support.ok){
 }
 ```
 
-Without this, a missing device and a permission problem only show as a `transport_error` every
-`reconnectMs` while the transport retries, and a module that will not load as a failure to load
+Without this, a missing device and a permission problem only show as a failed attempt in
+`comms_status` every `reconnectMs` while the transport retries, and a module that will not load as a failure to load
 `NcdSerial`.
 
 **Limits.**
@@ -128,7 +133,7 @@ The constructors do no I/O. Call `setupSerial()` on an `NcdSerial`, or `setupCli
 |---|---|---|---|
 | `reconnectMs` | both | `5000` | Milliseconds to wait before a retry. Above 0, at most 2147483647 |
 | `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and re-dialled at once, reported as `disconnected` with the reason `inactivity`. `0` or `false` turns this off. At most 2147483 |
-| `connectTimeoutMs` | `NcdTCP` | `5000` | Milliseconds a dial may take before it is given up and reported as `transport_error`. `0` leaves it to the operating system, which can take minutes |
+| `connectTimeoutMs` | `NcdTCP` | `5000` | Milliseconds a dial may take before it is given up and reported, with the code `ERR_NCD_CONNECT_TIMEOUT`. `0` leaves it to the operating system, which can take minutes |
 | `keepAlive` | `NcdTCP` | `true` | Whether TCP keepalive is on |
 | `keepAliveInitialDelayMs` | `NcdTCP` | `0` | Idle milliseconds before the first keepalive probe. See below |
 
@@ -155,66 +160,149 @@ They are checked before every attempt to open:
 
 `setupClient()` and `setupSerial()` throw an `Error` whose `code` is `ERR_NCD_NO_ADDRESS` when the
 check fails, and leave a link that is already up untouched. The transport's own retries never throw:
-with no usable address a retry emits `transport_error` with the same `ERR_NCD_NO_ADDRESS` error,
-once, does not open anything, and the transport's status becomes `stopped`. Call `retarget()` with a
+with no usable address a retry does not open anything, and the transport's state becomes `stopped`
+with the reason `no_address` and the same `ERR_NCD_NO_ADDRESS` error, once. Call `retarget()` with a
 usable address, or set one and call `setupClient()`, `setupSerial()` or `reconnect()`, to start it again.
 
 ## Using a transport
 
 | Event | Argument | When |
 |---|---|---|
-| `comms_status` | `{status, reason}` | The state of the link changed |
-| `transport_error` | the `Error` | An attempt to open the link failed, or the port or socket reported an error. Once per failed attempt |
-| `transport_comms_notice` | `{notice, ...}` | Something happened that is neither a change of state nor a failure. For a log; safe to ignore |
+| `comms_status` | `{state, reason, changed, stateSince, error, target}` | The state of the link or the reason for it changed, or an attempt to bring the link up failed |
+| `transport_comms_notice` | `{notice, ...}` | Something happened that is neither of those. For a log; safe to ignore |
 | `data` | one byte, as a number | Once per received byte |
 
-Both transports emit the same events for the same situations. `ready` and `closed_comms`, which
-`ncd-red-comm` had, are gone: `comms_status` carries both.
+Both transports emit the same events for the same situations. `ready`, `closed_comms` and
+`transport_error` are gone: `comms_status` carries all three. There is no `error` event and no
+`once()`.
 
-### Link state: `comms_status`
+### The link: `comms_status`
 
-A transport is always in one of four states, readable at any time as `transport.status`:
+`comms_status` is the only event a consumer has to listen to. Every emit describes the link in full:
 
-| `status` | Meaning | `reason` |
+```js
+{
+  state:      'disconnected',   // 'disconnected' | 'connected' | 'stopped'
+  reason:     'dropped',        // why: set by the last change
+  changed:    false,            // true when this emit changed the state or the reason
+  stateSince: 1764612345678,    // Date.now() when the transport entered this state
+  error: {                      // the failure this emit reports, or null
+    code:    'ECONNREFUSED',
+    message: 'connect ECONNREFUSED 192.168.1.50:2101'
+  },
+  target: { host: '192.168.1.50', port: 2101 }   // NcdSerial: { path, baudRate }
+}
+```
+
+There are two kinds of emit, told apart by `changed`:
+
+| `changed` | What happened | `error` |
 |---|---|---|
-| `init` | Constructed and never started. Never emitted; it is only what `status` reads before the first `setupSerial()`, `setupClient()`, `retarget()` or `reconnect()` | none |
+| `true` | The state changed, or the reason for it did | The failure that caused the change, or `null` |
+| `false` | An attempt to bring the link up failed, and nothing else changed | Always set |
+
+**It fires for every failed attempt.** While the link is down that is once every `reconnectMs`, for
+as long as the outage lasts. A listener that does work when the link goes down must check `changed`,
+or it will redo that work on every retry:
+
+```js
+var last = 'init';
+transport.on('comms_status', (s) => {
+	showStatus(s.state, s.reason, s.error && s.error.message);
+	if(s.state == last) return;        // a retry that failed, or only the reason changed
+	last = s.state;
+	if(s.state == 'connected') onLinkUp();
+	else onLinkDown();
+});
+```
+
+`changed` alone does not say the state itself changed: `retarget()` during an outage arrives with
+`changed: true` and the state still `disconnected`. Compare `state` with the last one seen, as
+above, when that matters.
+
+**States.** A transport is always in one of four:
+
+| `state` | Meaning | `reason` |
+|---|---|---|
+| `init` | Constructed and never started. Never emitted; it is only what `transport.status` reads before the first `setupSerial()`, `setupClient()`, `retarget()` or `reconnect()` | `null` |
 | `disconnected` | The link is down and the transport is working to bring it up | `starting`, `dropped`, `reconnect`, `retarget`, `replaced`, `inactivity` |
 | `connected` | The link is up | `opened` |
 | `stopped` | The link is down and nothing will happen until the consumer calls something | `closed`, `no_address` |
 
-The event fires only when `status` changes, with the reason for that change:
-
-| `reason` | The change |
-|---|---|
-| `starting` | The transport was started, from `init` or `stopped` |
-| `opened` | The link came up, the first time or again |
-| `dropped` | A link that was up went down without being asked to |
-| `reconnect` | `reconnect()` took a live link down; it reopens after `reconnectMs` |
-| `retarget` | `retarget()` took a live link down to open another address |
-| `replaced` | `setupSerial()` or `setupClient()` was called on a live link |
-| `inactivity` | A TCP link was quiet for `inactivityTimeoutSec` and is being re-dialled |
-| `closed` | `close()` was called |
-| `no_address` | A retry found no usable address; `transport_error` says what was wrong |
-
-Because it fires only on a change, a link that keeps failing to come up is one `disconnected`
-followed by a `transport_error` for each attempt, not a `disconnected` each time. A transport never
-returns to `init`.
-
-```js
-transport.on('comms_status', (s) => showStatus(s.status, s.reason));
-transport.on('transport_error', (err) => showDetail(err.message));
-```
-
 `disconnected` means wait: the transport retries by itself, forever. `stopped` means someone has
-to act. A status display can treat a short `disconnected` with the reason `inactivity`, `retarget`
-or `replaced` as routine, since `connected` normally follows within milliseconds.
+to act. A transport never returns to `init`.
+
+| `reason` | The change | `error` |
+|---|---|---|
+| `starting` | The transport was started, from `init` or `stopped` | `null` |
+| `opened` | The link came up, the first time or again | `null` |
+| `dropped` | A link that was up went down without being asked to | The cause, or `null` for a clean close by a TCP peer |
+| `reconnect` | `reconnect()` took a live link down; it reopens after `reconnectMs` | `null` |
+| `retarget` | `retarget()` was called, whatever the state was | `null` |
+| `replaced` | `setupSerial()` or `setupClient()` was called on a live link | `null` |
+| `inactivity` | A TCP link was quiet for `inactivityTimeoutSec` and is being re-dialled | `null` |
+| `closed` | `close()` was called | `null` |
+| `no_address` | A retry found no usable address | `ERR_NCD_NO_ADDRESS` |
+
+A status display can treat a short `disconnected` with the reason `inactivity`, `retarget` or
+`replaced` as routine, since `connected` normally follows within milliseconds.
+
+**The reason is the reason the link went down, and it stays.** `reconnect()`, `setupSerial()` and
+`setupClient()` on a link that is already `disconnected` emit nothing and leave the reason as it
+was, so a consumer that asks for a re-dial during an outage does not overwrite `dropped`. Two calls
+change the reason without changing the state, and are emitted with `changed: true`:
+
+- `retarget()` while `disconnected`: the reason becomes `retarget` and `target` the new address.
+- `close()` on a transport that is `stopped` for `no_address`: the reason becomes `closed`.
+
+**`stateSince`** is reset only when `state` changes; a change of reason alone keeps it, and so
+does a failed attempt. It is wall-clock time, for display. Do not compute a duration from it on a
+host whose clock may be stepped, as a gateway's is when it first reaches a time server after boot.
+
+**`error`** is a plain object, safe to log or put in a message, and `null` when there is none.
+`code` is always a non-empty string:
+
+| `code` | Meaning |
+|---|---|
+| `ECONNREFUSED`, `ECONNRESET`, `EHOSTUNREACH`, ... | Node's own code for a socket error |
+| `ERR_NCD_CONNECT_TIMEOUT` | A TCP dial got no answer within `connectTimeoutMs` |
+| `ERR_NCD_PORT_BUSY` | The serial port is held by another process |
+| `ERR_NCD_NO_ADDRESS` | There is no usable host and port, or path and baud rate |
+| `ERR_NCD_OPEN_FAILED` | An attempt to open failed and the underlying error had no code. Every other failed serial open |
+| `ERR_NCD_LINK_ERROR` | A link that was up failed and the underlying error had no code. Every serial drop that carries an error |
+
+`message` is the underlying error's text. For serial that is the operating system's wording and
+varies by platform, so it is for display and logs; branch on `code`. `serialport` gives no codes at
+all, so two things about a serial port are told apart like this:
+
+- **The port is held by another process:** `ERR_NCD_PORT_BUSY`. The usual cause is a second
+  container or service with the same port open. The lock it reports is advisory: a program that
+  opens the port without taking the lock (`screen`, `cat`) is not detected, and both then read the
+  same bytes. On Windows a held port reports "Access denied", the same as a permission problem, and
+  reads `ERR_NCD_OPEN_FAILED`.
+- **A missing device or a permission problem:** both read `ERR_NCD_OPEN_FAILED`. Call
+  `serialSupport(path)`, which returns a `reason` (`missing`, `permission`). It opens nothing, so it
+  cannot see a held port.
+
+For a TCP host that answers nothing at all, each attempt takes `connectTimeoutMs` to fail first, so
+with the defaults a failure is reported every 10 seconds. Nothing is reported for errors caused by a
+`close()`.
+
+**`target`** is the address the transport is using when the emit is made, read from its fields as
+they are: `{host, port}` for `NcdTCP`, `{path, baudRate}` for `NcdSerial`.
+
+**`transport.status`** returns the last message without `changed`:
+`{state, reason, stateSince, error, target}`. Its `error` is the last failure in the current state:
+each failed attempt replaces it, and any change sets it to that change's `error`, which is `null`
+once the link is up. The object passed to a listener and the one the getter returns are fresh each
+time; editing one changes nothing in the transport.
 
 ### Notices: `transport_comms_notice`
 
 | `notice` | Other properties | When |
 |---|---|---|
-| `retry_scheduled` | `delayMs` | An attempt to open the link will be made after this delay |
-| `inactivity_timeout` | `seconds` | A quiet TCP link is about to be replaced |
+| `retry_scheduled` | `delayMs` | An attempt to open the link will be made after this delay. It follows the `comms_status` for whatever caused it |
+| `inactivity_timeout` | `seconds` | A quiet TCP link is about to be replaced. It comes before the change to `disconnected` |
 | `stale_error` | `error` | A port or socket this transport had already let go of reported an error. It says nothing about the current link |
 
 More values of `notice` and more properties may be added; a listener should ignore what it does
@@ -224,60 +312,30 @@ not know. They are meant to be written to a log:
 transport.on('transport_comms_notice', (n) => log.debug('wireless-comms', n));
 ```
 
-### Failures: `transport_error`
+### Listeners that throw
 
-A drop does not always carry an error: a TCP peer that closes its end cleanly produces only the
-change to `disconnected`. A gateway that is unreachable from the start produces one `disconnected`
-(`starting`) and then `transport_error` on every attempt.
+A listener that throws stops neither the listeners after it nor what the transport does next.
 
-`transport_error` is the way to learn why the link is down. The error is passed on as Node or
-`serialport` gave it, and the two differ in what they carry:
+- **`comms_status` and `transport_comms_notice`:** every listener is called, the transport carries
+  on (a retry is still scheduled, a quiet link is still replaced), and each exception is thrown
+  again on the next tick, where it is an uncaught exception.
+- **`data`:** every listener gets every byte of the chunk, and the first error is thrown once the
+  chunk is done. The same holds for a listener on a parser event, since the parser runs inside the
+  transport's `data` event.
 
-| Transport | What the error carries | Examples |
-|---|---|---|
-| TCP | A `code` to branch on, and a message | `ECONNREFUSED`, `EHOSTUNREACH`, and `ERR_NCD_CONNECT_TIMEOUT` when a dial got no answer within `connectTimeoutMs` |
-| Serial | A message, and a `code` in one case: `ERR_NCD_PORT_BUSY`. Otherwise `err.code` is `undefined` | `Error: No such file or directory, cannot open /dev/ttyNOPE`, `Error Resource temporarily unavailable Cannot lock port` |
-
-The serial message is the operating system's text and varies by platform, so it is for display and
-logs rather than for branching. Two things can be told apart in code:
-
-- **The port is held by another process.** `serialport` gives no code for this, so the transport
-  adds one: `err.code` is `ERR_NCD_PORT_BUSY`. The usual cause is a second container or service
-  with the same port open.
-- **A missing device or a permission problem.** Call `serialSupport(path)`, which returns a
-  `reason` (`missing`, `permission`). It opens nothing, so it cannot see a held port.
-
-```js
-transport.on('transport_error', (err) => {
-	if(err.code == 'ERR_NCD_PORT_BUSY') showStatus('another program has the serial port open');
-});
-```
-
-`ERR_NCD_PORT_BUSY` has two limits. The lock it reports is advisory: a program that opens the port
-without taking the lock (`screen`, `cat`) is not detected, and both then read the same bytes. And
-on Windows a held port reports "Access denied", the same as a permission problem, so no code is
-set there.
-
-During an outage `transport_error` repeats every `reconnectMs`. For a TCP host that answers
-nothing at all, each attempt takes `connectTimeoutMs` to fail first, so with the defaults the error
-comes every 10 seconds. It is not emitted for errors caused
-by a `close()`, and listening for it is optional: with no listener nothing is thrown.
-
-There is no `error` event and no `once()`.
+This means an exception from a `comms_status` or notice listener never reaches the code that
+called `setupSerial()`, `setupClient()`, `close()`, `retarget()` or `reconnect()`, even when the
+emit happened inside that call. A process with no `uncaughtException` handler exits on such a bug,
+as it does for any listener that throws from a socket or timer callback.
 
 **The library writes nothing to the console.** Everything it has to report goes out as an event
-(`comms_status`, `transport_error`, `transport_comms_notice`, `protocol_comms_notice`) or as a
-rejected promise. A consumer
-that wants a log listens and writes its own; one that does not listen sees nothing.
-
-A `data` listener that throws does not cost the rest of the chunk it was in: every byte is still
-delivered, and the first error is thrown once the chunk is done. The same holds for a listener on
-a parser event, since the parser runs inside the transport's `data` event.
+(`comms_status`, `transport_comms_notice`, `protocol_comms_notice`) or as a rejected promise. A
+consumer that wants a log listens and writes its own; one that does not listen sees nothing.
 
 **The transport owns reconnection.** After an unexpected drop, or a first attempt that fails, it
 retries until the link is up. A consumer does not need to call anything to recover, and a
-`transport_error` listener should not call `setupSerial()`, `setupClient()` or `reconnect()`: a
-retry is already pending. After a drop serial makes one attempt at once and then one every
+`comms_status` listener has no need to call `setupSerial()`, `setupClient()` or `reconnect()` on a
+failure: a retry is already pending. After a drop serial makes one attempt at once and then one every
 `reconnectMs`; TCP makes one every `reconnectMs`.
 
 | Call | Effect |
@@ -285,8 +343,8 @@ retry is already pending. After a drop serial makes one attempt at once and then
 | `setupSerial()`, `setupClient()` | Opens the link. Called on a transport that already has one, replaces it: the status is `disconnected` (`replaced`), and writes are refused, until it is `connected` again |
 | `write(bytes, cb)` | Sends an array of bytes or a `Buffer`. See below |
 | `retarget(...)` | Points the transport at another address and opens it at once. See below |
-| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, or was never opened, makes sure one attempt is pending. A live link goes to `disconnected` (`reconnect`) |
-| `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. The status becomes `stopped` (`closed`). `cb`, if given, is called with no arguments once the link is down. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. May be called from a `closed_comms` listener to stop the automatic retry |
+| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, makes sure one attempt is pending and emits nothing. A live link goes to `disconnected` (`reconnect`); a transport that was never started, or is `stopped` for `no_address`, to `disconnected` (`starting`) |
+| `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. The status becomes `stopped` (`closed`). `cb`, if given, is called with no arguments once the link is down. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. May be called from a `comms_status` listener to stop the automatic retry |
 | `on(event, fn)`, `removeListener(event, fn)` | Attach and detach listeners |
 | `NcdSerial.list()` | Static. Resolves with the serial ports `serialport` reports |
 
@@ -303,14 +361,15 @@ serial.retarget('/dev/ttymxc2', 9600);                   // the same port at ano
 - An option that is left out keeps the value it has.
 - Everything is checked first. A bad address throws `ERR_NCD_NO_ADDRESS` and a bad option a
   `TypeError`, and the current link is left as it was.
-- A link that was up goes to `disconnected` with the reason `retarget`. `connected` follows when
-  the new link is up; if it cannot be opened, `transport_error` and the usual retries follow.
+- Whatever the state was, `comms_status` reports `disconnected` with the reason `retarget` and the
+  new `target`. `connected` follows when the new link is up; if it cannot be opened, the failures
+  and the usual retries follow.
 - It cancels a pending retry, and it opens a transport that `close()` had stopped.
 - A request sent to the old address just before the call gets no answer and times out. Anything
   the consumer remembers about the old modem (its address, its network ID) is the consumer's to
   forget.
 
-Use it instead of assigning `host`, `port` or `_available`, or destroying `client`, from outside.
+Use it instead of assigning `host` or `port`, or destroying `client`, from outside.
 
 **Writing.** `cb` is optional.
 
@@ -321,9 +380,11 @@ Use it instead of assigning `host`, `port` or `_available`, or destroying `clien
   tick with an `Error` whose `code` is `ERR_NCD_NOT_CONNECTED`.
 
 **Is the link up?** `transport.available` is `true` while it is, and `transport.status` gives the
-full state. Both are read-only, and both always agree with the last `comms_status`: writes are
-accepted exactly while the status is `connected`. (`_available` is the field behind `available`;
-older code reads and writes that, and it still works, but writing it does not change `status`.)
+full description. `available` is computed from the state, so the two cannot disagree, inside a
+listener included: writes are accepted exactly while the state is `connected`. `_available`, which
+older code used, reads the same value. Neither can be written: an assignment to `available` or
+`_available` throws a `TypeError` in strict code (any class body or ES module) and does nothing
+elsewhere. To take a link down, call `reconnect()`, `retarget()` or `close()`.
 
 **Reopening after `close()`.** Wait for the `close(cb)` callback before calling `setupSerial()`
 again. A serial port reopened while the old one is still closing can fail with a lock error and
@@ -490,7 +551,7 @@ modem.on('protocol_comms_notice', (n) => {
 ```
 
 Problems with the link itself are not parser notices. They come from the transport, as
-`comms_status` and `transport_error`.
+`comms_status`.
 
 Limits. A run of noise can contain a false frame with a matching checksum, about one candidate in
 256; the checksum is one byte and nothing here changes that. A corrupt frame whose payload holds
@@ -529,7 +590,7 @@ published with the package. Run them from the checkout, after `npm install`.
 | `test/fuzz/short-frames.js` | For each frame type, the data lengths at which decoding throws | `node test/fuzz/short-frames.js`, or add the path of another parser file to compare. No hardware. Exits 1 if any length throws |
 | `test/hardware/gateway-check.js` | The library against a real modem: support check, AT commands, timeouts, reconnect, close, a held port, TCP through a bridge, failure paths, a wrong baud rate | `PORT=/dev/ttymxc2 node test/hardware/gateway-check.js`, with the port free. About 75 s. Prints results to compare with the expected values |
 | `test/hardware/retarget.js` | `retarget()` on a real port: another baud rate and back, a missing device and back | `PORT=/dev/ttymxc2 node test/hardware/retarget.js`, with the port free. About 5 s |
-| `test/hardware/held-port.js` | What `transport_error` carries for a held port and for a missing device | `PORT=/dev/ttymxc2 node test/hardware/held-port.js`, with the port free. A few seconds |
+| `test/hardware/held-port.js` | What `comms_status` carries for a held port and for a missing device | `PORT=/dev/ttymxc2 node test/hardware/held-port.js`, with the port free. A few seconds |
 
 The hardware scripts only read from the modem. `test/hardware/README.md` has the Docker commands,
 what to stop first, and the expected output for each section.

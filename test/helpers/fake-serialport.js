@@ -58,6 +58,25 @@ class FakeSerialPort extends EventEmitter{
 		err.disconnected = true;
 		this.emit('close', err);
 	}
+	// What serialport does when a write fails: it fails the stream, which destroys it, and closes
+	// the port. Three events come from that, in an order that depends on how fast the binding
+	// closes. 'native': 'error', then 'close' with no argument, and the 'close' that carries the
+	// disconnect later. 'mock': the disconnect 'close' first, as @serialport/binding-mock gives it.
+	simulateWriteFailure(order){
+		var err = new Error('EIO: i/o error, write');
+		var gone = new Error('Port disconnected');
+		gone.disconnected = true;
+		this.isOpen = false;
+		if(order == 'mock'){
+			this.emit('close', gone);
+			this.emit('error', err);
+			this.emit('close');
+			return;
+		}
+		this.emit('error', err);
+		this.emit('close');
+		setImmediate(() => this.emit('close', gone));
+	}
 	simulateData(bytes){
 		this.emit('data', Buffer.from(bytes));
 	}

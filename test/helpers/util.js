@@ -18,15 +18,16 @@ function next(target, event, ms = 1000){
 	});
 }
 
-// Resolves with the next comms_status whose status (and reason, if given) match.
-function nextStatus(target, status, reason, ms = 1000){
+// Resolves with the next comms_status that changed to `state` (and `reason`, if given). Emits with
+// changed false, which report a failed attempt, are passed over.
+function nextStatus(target, state, reason, ms = 1000){
 	return new Promise((resolve, reject) => {
 		var done = false;
 		var timer = setTimeout(() => {
-			if(!done){ done = true; reject(new Error('timed out waiting for comms_status "' + status + (reason ? ':' + reason : '') + '"')); }
+			if(!done){ done = true; reject(new Error('timed out waiting for comms_status "' + state + (reason ? ':' + reason : '') + '"')); }
 		}, ms);
 		target.on('comms_status', (s) => {
-			if(done || s.status != status || (reason && s.reason != reason)) return;
+			if(done || !s.changed || s.state != state || (reason && s.reason != reason)) return;
 			done = true;
 			clearTimeout(timer);
 			resolve(s);
@@ -37,10 +38,48 @@ function nextStatus(target, status, reason, ms = 1000){
 function up(target, ms){ return nextStatus(target, 'connected', null, ms); }
 // The link went down without being asked to.
 function dropped(target, ms){ return nextStatus(target, 'disconnected', 'dropped', ms); }
-// Records every comms_status on `list` as 'status:reason'.
+// Resolves with the next comms_status that carries an error, whether or not it changed anything.
+function nextError(target, ms = 1000){
+	return new Promise((resolve, reject) => {
+		var done = false;
+		var timer = setTimeout(() => {
+			if(!done){ done = true; reject(new Error('timed out waiting for a comms_status with an error')); }
+		}, ms);
+		target.on('comms_status', (s) => {
+			if(done || !s.error) return;
+			done = true;
+			clearTimeout(timer);
+			resolve(s);
+		});
+	});
+}
+// Records every comms_status on `list`: a change as 'state:reason', with '!CODE' after it when it
+// carries an error, and a failure that changed nothing as 'fail:CODE'.
 function track(target, list){
-	target.on('comms_status', (s) => list.push(s.status + ':' + s.reason));
+	target.on('comms_status', (s) => {
+		if(!s.changed) list.push('fail:' + s.error.code);
+		else list.push(s.state + ':' + s.reason + (s.error ? '!' + s.error.code : ''));
+	});
 	return list;
+}
+// Records the error of every comms_status that has one on `list`.
+function errorsOf(target, list){
+	target.on('comms_status', (s) => { if(s.error) list.push(s.error); });
+	return list;
+}
+// Resolves with the next uncaught exception, taking it away from the test runner, which would
+// otherwise fail the test for it. The library rethrows a listener's exception on the next tick.
+function nextUncaught(ms = 1000){
+	return new Promise((resolve, reject) => {
+		var original = process.listeners('uncaughtException');
+		process.removeAllListeners('uncaughtException');
+		var restore = () => {
+			process.removeAllListeners('uncaughtException');
+			original.forEach((fn) => process.on('uncaughtException', fn));
+		};
+		var timer = setTimeout(() => { restore(); reject(new Error('timed out waiting for an uncaught exception')); }, ms);
+		process.once('uncaughtException', (err) => { clearTimeout(timer); restore(); resolve(err); });
+	});
 }
 
 function wait(ms){
@@ -82,4 +121,4 @@ function quiet(t){
 	t.after(() => { console.log = log; });
 }
 
-module.exports = { next, nextStatus, up, dropped, track, wait, tick, server, quiet };
+module.exports = { next, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, wait, tick, server, quiet };

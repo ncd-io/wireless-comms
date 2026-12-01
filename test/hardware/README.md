@@ -1,7 +1,8 @@
 # Hardware checks
 
 Scripts that run the library against a real modem on a serial port. They are the ones used for the
-gateway run recorded in the rebuild plan (2026-11-30), kept here so later runs use the same code.
+gateway runs recorded in the rebuild plan (2026-11-30 and 2026-12-01), kept here so later runs use
+the same code.
 
 They are not part of `npm test`, are not published with the package, and print results for a
 person to read: only a crash or a port that will not open gives a non-zero exit code. Compare the
@@ -10,7 +11,7 @@ output with the expected values below.
 | Script | What it does | Takes |
 |---|---|---|
 | `gateway-check.js` | The full check: sections A to Z below | About 75 s |
-| `held-port.js` | What `transport_error` carries for a held port and for a missing device | A few seconds |
+| `held-port.js` | What `comms_status` carries for a held port and for a missing device | A few seconds |
 | `retarget.js` | `retarget()`: the same port at 9600 baud and back, a missing device and back, with a parser attached | About 5 s |
 
 ## Before running
@@ -64,6 +65,10 @@ docker run --rm -v "$PWD":/wc:ro -e ONLY_SUPPORT=1 --device /dev/ttymxc2 --user 
 Values in the "Expect" column are from the test gateway (arm64, onboard UART, modem at 115200).
 Addresses, firmware and signal values are the modem's own and will differ elsewhere.
 
+Each `comms_status` is printed as `state:reason` when it changed the state or the reason, with
+`!CODE` after it if it carries an error, and as `fail:CODE` when it reports a failed attempt that
+changed nothing.
+
 | Section | Checks | Expect |
 |---|---|---|
 | A | `serialSupport()` with no path, with `PORT`, and with a path that does not exist | `ok`, `ok`, `missing` |
@@ -71,10 +76,10 @@ Addresses, firmware and signal values are the modem's own and will differ elsewh
 | C | `withTimeout(1)`, then `ND` with a 2 s limit | The first rejects within a few ms. `ND` gives a first answer if a module is in range, otherwise times out at 2 s; either is fine |
 | D | Listens for 30 s | Counts of sensor frames, senders, frame types and notices. `receive_packet: 0` means no sensor transmitted, not a fault |
 | F | `reconnect()`, `close(cb)`, then `setupSerial()` at once | A write in the gap is refused at once; back after about 5 s; `close` calls back in a few ms; the port reopens and answers |
-| J | A second transport opens the held port | `transport_error:ERR_NCD_PORT_BUSY` on every attempt; the first link still answers |
+| J | A second transport opens the held port | `disconnected:starting`, then `fail:ERR_NCD_PORT_BUSY` on every attempt; the first link still answers |
 | K | TCP to the modem, through a loopback bridge the script starts | AT commands answer |
-| L | A stray `0x7E` ahead of a response; the bridge stopped, restarted, and never reachable | One `frame_too_long` notice and the response still resolves. Stopped: `disconnected:dropped` once, then `te:ECONNREFUSED` per attempt. Restarted: `connected:opened`. Never reachable: `disconnected:starting`, then `te:ECONNREFUSED` only, and no `disconnected:dropped` |
-| H | A device that does not exist | `disconnected:starting`, then `transport_error` per attempt with a message and no code; no `disconnected:dropped` |
+| L | A stray `0x7E` ahead of a response; the bridge stopped, restarted, and never reachable | One `frame_too_long` notice and the response still resolves. Stopped: `disconnected:dropped` once, then `fail:ECONNREFUSED` per attempt. Restarted: `connected:opened`. Never reachable: `disconnected:starting`, then `fail:ECONNREFUSED` only, and no `disconnected:dropped` |
+| H | A device that does not exist | `disconnected:starting`, then `fail:ERR_NCD_OPEN_FAILED` per attempt; no `disconnected:dropped` |
 | I | No address on serial and TCP; a fourth argument to `NcdTCP` | `ERR_NCD_NO_ADDRESS`, `ERR_NCD_NO_ADDRESS`, `TypeError` |
 | G | The port at 9600 baud, 30 s | Opens; the AT command times out. `framing_lost` appears only if the modem or sensors send during the window; with a silent link there are no notices |
 | Z | Back at 115200 | `OK`, and `library log lines suppressed in this run: 0`: the library writes nothing to the console |
@@ -85,8 +90,8 @@ There is no section E.
 
 ```
 first link ready
-second: code ERR_NCD_PORT_BUSY | message Error Resource temporarily unavailable Cannot lock port
-missing: code undefined | message Error: No such file or directory, cannot open /dev/ttyNOPE
+second: state disconnected:starting | changed false | code ERR_NCD_PORT_BUSY | message Error Resource temporarily unavailable Cannot lock port | target {"path":"/dev/ttymxc2","baudRate":115200}
+missing: state disconnected:starting | changed false | code ERR_NCD_OPEN_FAILED | message Error: No such file or directory, cannot open /dev/ttyNOPE
 ```
 
 ## Not covered
@@ -96,13 +101,15 @@ process), two containers contending for one port, OTA, and Windows.
 
 ## What `retarget.js` prints
 
+A target other than the port at 115200 is shown in brackets.
+
 ```
-open at 115200: 4ms disconnected:starting | 8ms connected:opened | available true | AT SL OK
-retarget to 9600: 2ms disconnected:retarget | 5ms connected:opened | available true | AT SL REJECTED Request timed out without response
-retarget to 115200: 1ms disconnected:retarget | 4ms connected:opened | available true | AT SL OK
-retarget to /dev/ttyNOPE: 1ms disconnected:retarget | 4ms transport_error:... | 1007ms transport_error:... | 2010ms transport_error:... | available false | AT SL REJECTED Transport refused the write
-retarget back: 3ms connected:opened | available true | AT SL OK
+open at 115200: 6ms disconnected:starting | 9ms connected:opened | available true | AT SL OK
+retarget to 9600: 3ms disconnected:retarget [9600] | 6ms connected:opened [9600] | available true | AT SL REJECTED Request timed out without response
+retarget to 115200: 2ms disconnected:retarget | 3ms connected:opened | available true | AT SL OK
+retarget to /dev/ttyNOPE: 1ms disconnected:retarget [/dev/ttyNOPE] | 4ms fail:ERR_NCD_OPEN_FAILED [/dev/ttyNOPE] | 1008ms fail:ERR_NCD_OPEN_FAILED [/dev/ttyNOPE] | 2011ms fail:ERR_NCD_OPEN_FAILED [/dev/ttyNOPE] | available false | AT SL REJECTED Transport refused the write
+retarget back: 1ms disconnected:retarget | 2ms connected:opened | available true | AT SL OK
 ```
 
-No line should show `disconnected:dropped`. The last step shows no `disconnected` because the
-transport already was.
+No line should show `disconnected:dropped`. The last step retargets a transport that is already
+disconnected; that is reported too, with the new target.

@@ -17,6 +17,9 @@ const PORT = process.env.PORT || '/dev/ttymxc2', BAUD = 115200;
 const log = console.log; const say = (...a) => log(...a);
 let libLines = 0; console.log = () => { libLines++; };
 const wait = (ms) => new Promise(r => setTimeout(r, ms));
+// One comms_status as text: a change as 'state:reason', with '!CODE' when it carries an error; a
+// failed attempt that changed nothing as 'fail:CODE'.
+const fmt = (s) => s.changed ? s.state + ':' + s.reason + (s.error ? '!' + s.error.code : '') : 'fail:' + s.error.code;
 const hex = (a) => Array.from(a || []).map(x => ('0' + x.toString(16)).slice(-2)).join('');
 const until = (fn, ms) => new Promise(r => { const t0 = Date.now(); const i = setInterval(() => { if (fn() || Date.now() - t0 > ms) { clearInterval(i); r(Date.now() - t0); } }, 10); });
 const timed = async (p) => { const t0 = Date.now(); try { const r = await p; return { ms: Date.now() - t0, ok: true, r }; } catch (e) { return { ms: Date.now() - t0, ok: false, e }; } };
@@ -28,15 +31,15 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
 
   const t = new comms.NcdSerial(PORT, BAUD);
   const digi = new comms.NcdDigiParser(t);
-  const ev = []; t.on('comms_status', (s) => ev.push(s.status + ':' + s.reason)); t.on('transport_error', (err) => ev.push('transport_error:' + (err.code || err.message)));
+  const ev = []; t.on('comms_status', (s) => ev.push(fmt(s)));
   const notices = {}; digi.on('protocol_comms_notice', (n) => { notices[n.notice] = (notices[n.notice] || 0) + 1; });
   const types = {}; let rx = 0; const macs = new Set();
   digi.on('digi_frame', f => { types[f.type] = (types[f.type] || 0) + 1; });
   digi.on('receive_packet', f => { rx++; macs.add(f.mac); });
   t.setupSerial();
-  const openMs = await until(() => t._available, 8000);
-  say('B open: available', t._available, 'after', openMs, 'ms | events', ev.join(','));
-  if (!t._available) { say('port did not open; stopping'); process.exit(2); }
+  const openMs = await until(() => t.available, 8000);
+  say('B open: available', t.available, 'after', openMs, 'ms | events', ev.join(','));
+  if (!t.available) { say('port did not open; stopping'); process.exit(2); }
   for (const c of ['SH', 'SL', 'ID', 'VR', 'AP', 'AO', 'BD', 'NP', 'DB']) say('  AT ' + c + ':', show(await timed(digi.send.at_command(c))));
   const lat = []; for (let i = 0; i < 20; i++) lat.push((await timed(digi.send.at_command('SL'))).ms);
   say('  20 x AT SL latency ms: min', Math.min(...lat), 'max', Math.max(...lat), 'avg', Math.round(lat.reduce((a, b) => a + b) / lat.length));
@@ -49,16 +52,16 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
   say('  receive_packet:', rx, '| senders:', macs.size, '| frame types:', JSON.stringify(types), '| notices:', JSON.stringify(notices));
 
   let t1 = Date.now(); t.reconnect();
-  say('F reconnect(): available', t._available, '| write returns', t.write([0x7e]), '| AT in the gap:', show(await timed(digi.send.at_command('SL'))));
-  say('  back up after', await until(() => t._available, 12000) + (Date.now() - t1 - 0) * 0, 'ms more; total', Date.now() - t1, 'ms | AT SL:', show(await timed(digi.send.at_command('SL'))));
+  say('F reconnect(): available', t.available, '| write returns', t.write([0x7e]), '| AT in the gap:', show(await timed(digi.send.at_command('SL'))));
+  say('  back up after', await until(() => t.available, 12000) + (Date.now() - t1 - 0) * 0, 'ms more; total', Date.now() - t1, 'ms | AT SL:', show(await timed(digi.send.at_command('SL'))));
   t1 = Date.now(); await new Promise(r => t.close(r));
   say('  close(cb) called back after', Date.now() - t1, 'ms; isOpen', t.serial.isOpen);
-  t.setupSerial(); await until(() => t._available, 5000);
-  say('  setupSerial() straight after: available', t._available, '| AT SL:', show(await timed(digi.send.at_command('SL'))), '| events', ev.join(','));
+  t.setupSerial(); await until(() => t.available, 5000);
+  say('  setupSerial() straight after: available', t.available, '| AT SL:', show(await timed(digi.send.at_command('SL'))), '| events', ev.join(','));
 
   // J: a second transport on the same device while the first holds it.
   const t2 = new comms.NcdSerial(PORT, BAUD, { reconnectMs: 400 }); const ev2 = [];
-  t2.on('comms_status', (s) => ev2.push(s.status + ':' + s.reason)); t2.on('transport_error', (e) => ev2.push('transport_error:' + (e.code || e.message)));
+  t2.on('comms_status', (s) => ev2.push(fmt(s)));
   t2.setupSerial(); await wait(1500); await new Promise(r => t2.close(r));
   say('J second open of the held port, 1.5 s:', ev2.length ? ev2.join(' | ') : 'no events', '| first still answers:', show(await timed(digi.send.at_command('SL'))));
 
@@ -70,25 +73,25 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
   const mk = () => net.createServer((s) => { sock = s; s.on('data', (d) => sp.write(d)); s.on('error', () => {}); s.on('close', () => { if (sock === s) sock = null; }); });
   let srv = mk(); await new Promise(r => srv.listen(0, '127.0.0.1', r)); const tcpPort = srv.address().port;
   const tcp = new comms.NcdTCP('127.0.0.1', tcpPort, { reconnectMs: 500, inactivityTimeoutSec: 0 }); const tdigi = new comms.NcdDigiParser(tcp);
-  const tev = []; tcp.on('comms_status', (s) => tev.push(s.status + ':' + s.reason)); tcp.on('transport_error', (e) => tev.push('te:' + e.code));
+  const tev = []; tcp.on('comms_status', (s) => tev.push(fmt(s)));
   const tn = []; tdigi.on('protocol_comms_notice', (n) => tn.push(n.notice));
-  tcp.setupClient(); await until(() => tcp._available, 3000);
-  say('K TCP via bridge: available', tcp._available, '| AT SL:', show(await timed(tdigi.send.at_command('SL'))), '| AT ID:', show(await timed(tdigi.send.at_command('ID'))));
+  tcp.setupClient(); await until(() => tcp.available, 3000);
+  say('K TCP via bridge: available', tcp.available, '| AT SL:', show(await timed(tdigi.send.at_command('SL'))), '| AT ID:', show(await timed(tdigi.send.at_command('ID'))));
   inject = true;
   say('L stray 0x7E put in front of the next response: AT SL:', show(await timed(tdigi.send.at_command('SL'))), '| notices:', tn.join(','), '| then AT SL:', show(await timed(tdigi.send.at_command('SL'))));
   sock.destroy(); await new Promise(r => srv.close(r)); await wait(1800);
   say('  bridge stopped for 1.8 s:', tev.join(' '));
-  tev.length = 0; srv = mk(); await new Promise(r => srv.listen(tcpPort, '127.0.0.1', r)); await until(() => tcp._available, 3000);
+  tev.length = 0; srv = mk(); await new Promise(r => srv.listen(tcpPort, '127.0.0.1', r)); await until(() => tcp.available, 3000);
   say('  bridge back:', tev.join(' '), '| AT SL:', show(await timed(tdigi.send.at_command('SL'))));
   await new Promise(r => tcp.close(r)); tdigi.close(); if (sock) sock.destroy(); await new Promise(r => srv.close(r));
-  const dead = new comms.NcdTCP('127.0.0.1', tcpPort, { reconnectMs: 300 }); const dev = []; dead.on('comms_status', (s) => dev.push(s.status + ':' + s.reason)); dead.on('transport_error', (e) => dev.push('te:' + e.code));
+  const dead = new comms.NcdTCP('127.0.0.1', tcpPort, { reconnectMs: 300 }); const dev = []; dead.on('comms_status', (s) => dev.push(fmt(s)));
   dead.setupClient(); await wait(1100); dead.close();
   say('  TCP never reachable, 1.1 s:', dev.join(' '));
   await new Promise(r => sp.close(r));
 
   // H, I: failure paths.
   const nope = new comms.NcdSerial('/dev/ttyNOPE', BAUD, { reconnectMs: 400 }); const nev = [];
-  nope.on('comms_status', (s) => nev.push(s.status + ':' + s.reason)); nope.on('transport_error', (e) => nev.push('te:' + (e.code || e.message)));
+  nope.on('comms_status', (s) => nev.push(fmt(s)));
   nope.setupSerial(); await wait(1500); nope.close();
   say('H missing device, 1.5 s:', nev.join(' | '));
   const thrown = (fn) => { try { fn(); return 'did not throw'; } catch (e) { return e.code || e.constructor.name; } };
@@ -97,12 +100,12 @@ const show = (x) => x.ok ? (x.r.status + ' ' + hex(x.r.data) + ' (' + x.ms + ' m
   // G: wrong baud rate.
   const w = new comms.NcdSerial(PORT, 9600); const wd = new comms.NcdDigiParser(w); const wn = {}; let wf = 0;
   wd.on('protocol_comms_notice', (n) => { wn[n.notice] = (wn[n.notice] || 0) + 1; }); wd.on('digi_frame', () => wf++);
-  w.setupSerial(); await until(() => w._available, 5000);
-  say('G wrong baud 9600: opened', w._available, '| AT SL:', show(await timed(wd.send.withTimeout(1500).at_command('SL'))));
+  w.setupSerial(); await until(() => w.available, 5000);
+  say('G wrong baud 9600: opened', w.available, '| AT SL:', show(await timed(wd.send.withTimeout(1500).at_command('SL'))));
   await wait(30000);
   say('  after 30 s: frames', wf, '| notices', JSON.stringify(wn), '| bytes discarded so far', wd._discarded);
   await new Promise(r => w.close(r)); wd.close();
-  const z = new comms.NcdSerial(PORT, BAUD); const zd = new comms.NcdDigiParser(z); z.setupSerial(); await until(() => z._available, 5000);
+  const z = new comms.NcdSerial(PORT, BAUD); const zd = new comms.NcdDigiParser(z); z.setupSerial(); await until(() => z.available, 5000);
   say('Z back at 115200: AT SL:', show(await timed(zd.send.at_command('SL'))), '| library log lines suppressed in this run:', libLines);
   await new Promise(r => z.close(r)); zd.close();
   process.exit(0);
