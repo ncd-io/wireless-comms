@@ -568,8 +568,11 @@ keys, such as `source_mac` on an `explicit_rx_indicator`.
 
 Setting `modem.report_rssi = true` adds `rssi` to each `receive_packet`. It is a promise, not a
 number: it resolves with the response to an `at_command('DB')`, and the signal strength is
-`response.data[0]`, in dBm below zero. The promise never rejects. If the read fails or times out it
-resolves with `{data: [0]}`, and 0 is not a value a real reading takes. A read that times out
+`response.data[0]`, in dBm below zero.
+
+**An `rssi` of 0 means the read failed.** It is not a signal strength: a real reading is never 0.
+The promise never rejects. If the `DB` read fails or times out it resolves with `{data: [0]}`, so
+the packet is still delivered and a consumer that stores `data[0]` stores 0. A read that times out
 takes `localTimeoutMs` to resolve.
 
 ## Tests
