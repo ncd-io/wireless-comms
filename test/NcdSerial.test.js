@@ -3,7 +3,7 @@ const FakeSerialPort = require('./helpers/fake-serialport');
 const test = require('node:test');
 const assert = require('node:assert');
 const NcdSerial = require('../lib/transport/NcdSerial.js');
-const { next, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, tick, wait, quiet } = require('./helpers/util');
+const { settled, next, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, tick, wait, quiet } = require('./helpers/util');
 
 test.beforeEach(() => FakeSerialPort.reset());
 
@@ -107,6 +107,7 @@ async function opened(){
 	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
+	settled(serial);
 	return { serial, events, port: FakeSerialPort.last() };
 }
 
@@ -119,6 +120,51 @@ test('an unexpected drop is announced and the port reopens at once', async (t) =
 	await tick();
 	assert.strictEqual(serial._available, true);
 	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'connected:opened']);
+});
+
+// A port that opened and dropped straight away used to be reopened at once, every time: with a
+// device that keeps doing that, thousands of times a second, reconnectMs never applied.
+test('a port that drops sooner than reconnectMs after opening is reopened after reconnectMs, not at once', async (t) => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
+	const events = track(serial, []);
+	const notices = [];
+	serial.on('transport_comms_notice', (n) => notices.push(n.notice + ':' + n.delayMs));
+	serial.setupSerial();
+	await tick();
+	assert.strictEqual(serial.available, true);
+	FakeSerialPort.last().simulateDrop();
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 1, 'no new port yet');
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR']);
+	assert.deepStrictEqual(notices, ['retry_scheduled:5000'], 'after the status emit for the drop');
+	t.mock.timers.tick(4999);
+	assert.strictEqual(FakeSerialPort.instances.length, 1);
+	t.mock.timers.tick(1);
+	assert.strictEqual(FakeSerialPort.instances.length, 2);
+	await tick();
+	assert.strictEqual(events[3], 'connected:opened');
+	// The same again: every short-lived link waits, not only the first.
+	FakeSerialPort.last().simulateDrop();
+	await tick();
+	assert.strictEqual(FakeSerialPort.instances.length, 2);
+	t.mock.timers.tick(5000);
+	assert.strictEqual(FakeSerialPort.instances.length, 3);
+	serial.close();
+});
+
+test('a port that has been up for reconnectMs is reopened at once when it drops, by the real clock', async () => {
+	const serial = new NcdSerial('/dev/ttyFAKE', 115200, { reconnectMs: 30 });
+	const notices = [];
+	serial.on('transport_comms_notice', (n) => notices.push(n.notice));
+	var ready = up(serial);
+	serial.setupSerial();
+	await ready;
+	await wait(45);
+	FakeSerialPort.last().simulateDrop();
+	assert.strictEqual(FakeSerialPort.instances.length, 2, 'a new port object, with no delay');
+	assert.deepStrictEqual(notices, [], 'no retry was scheduled');
+	serial.close();
 });
 
 test('a drop whose device is gone retries every 5 seconds until it is back', async (t) => {
@@ -620,6 +666,7 @@ test('a close this transport did not ask for is a drop, even with no error', asy
 	var ready = up(serial);
 	serial.setupSerial();
 	await ready;
+	settled(serial);
 	const port = FakeSerialPort.last();
 	ready = up(serial);
 	// Something outside the transport closes the port: 'close' arrives with no error.
@@ -653,6 +700,7 @@ test('a retry or a drop with no usable path reports ERR_NCD_NO_ADDRESS and goes 
 	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
+	settled(serial);
 	serial.port = undefined;
 	FakeSerialPort.last().simulateDrop();
 	await tick();
@@ -758,6 +806,7 @@ test('ready, closed_comms and transport_error are gone, and an error from a disc
 	var ready = up(serial);
 	serial.setupSerial();
 	await ready;
+	settled(serial);
 	const first = FakeSerialPort.last();
 	first.simulateDrop();
 	await up(serial);
@@ -923,6 +972,7 @@ test('available and _available agree with the state inside every listener, and n
 	serial.on('transport_comms_notice', (n) => check(n.notice));
 	serial.setupSerial();
 	await tick();
+	settled(serial);
 	FakeSerialPort.failOpen = true;
 	FakeSerialPort.last().simulateDrop();
 	await tick();

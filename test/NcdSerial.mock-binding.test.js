@@ -18,7 +18,7 @@ Module._load = function(request, ...rest){
 const test = require('node:test');
 const assert = require('node:assert');
 const NcdSerial = require('../lib/transport/NcdSerial.js');
-const { up, track, wait, nextUncaught, nextStatus } = require('./helpers/util');
+const { settled, up, track, wait, nextUncaught, nextStatus } = require('./helpers/util');
 
 test.beforeEach(() => {
 	MockBinding.reset();
@@ -33,6 +33,7 @@ async function opened(reconnectMs = 2000){
 	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
+	settled(serial);
 	return { serial, events, notices };
 }
 // Makes the next write fail, as a device that has gone away does. `closeDelayMs` makes the
@@ -180,4 +181,29 @@ test('a close of the transport\'s own that never returns is given up on after re
 	serial.close(() => { called = true; });
 	await wait(10);
 	assert.strictEqual(called, true, 'close(cb) is not held either');
+});
+
+// Every open succeeds and the first read fails, as a device that enumerates and then errors does.
+// Reopening at once each time made 20000 opens in under a second, with reconnectMs at 5000.
+test('a port that opens and drops every time is opened once per reconnectMs', async () => {
+	const open = MockBinding.open;
+	var opens = 0;
+	MockBinding.open = async function(options){
+		const port = await open.call(MockBinding, options);
+		opens++;
+		port.read = () => Promise.reject(new Error('EIO: i/o error, read'));
+		return port;
+	};
+	const serial = new NcdSerial('/dev/ttyMOCK', 115200, { reconnectMs: 100 });
+	const events = track(serial, []);
+	try{
+		serial.setupSerial();
+		await wait(450);
+	}finally{
+		MockBinding.open = open;
+	}
+	await new Promise((done) => serial.close(done));
+	assert.ok(opens >= 3 && opens <= 5, 'one open per 100 ms over 450 ms, got ' + opens);
+	assert.strictEqual(events.filter((e) => e == 'connected:opened').length, opens);
+	assert.strictEqual(events.filter((e) => e.startsWith('disconnected:dropped')).length, opens);
 });

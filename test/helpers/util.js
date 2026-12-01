@@ -132,4 +132,11 @@ function quiet(t){
 	t.after(() => { console.log = log; });
 }
 
-module.exports = { next, isFailure, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, wait, tick, server, quiet };
+// Makes an open serial link read as having been up for its reconnectMs. A link that drops sooner
+// than that is not reopened at once, and no test keeps one open for five seconds.
+function settled(serial){
+	serial._upAt -= serial.serialReconnectTime;
+	return serial;
+}
+
+module.exports = { settled, next, isFailure, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, wait, tick, server, quiet };

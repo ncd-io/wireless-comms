@@ -316,8 +316,11 @@ A listener that throws stops neither the listeners after it nor what the transpo
   on (a retry is still scheduled, a quiet link is still replaced), and each exception is thrown
   again on the next tick.
 - **`data`:** every listener gets every byte of the chunk, the port or socket keeps reading, and
-  the first exception of the chunk is thrown again on the next tick. The same holds for a listener
-  on a parser event, since the parser runs inside the transport's `data` event.
+  the first exception of the chunk is thrown again on the next tick.
+- **Parser events** (a frame type such as `receive_packet`, `digi_frame`,
+  `protocol_comms_notice`): every listener is called, and each exception is thrown again on the
+  next tick. A listener that throws on a frame's own event costs neither the listeners after it
+  nor the `digi_frame` for that frame, and the frames behind it in the chunk are still read.
 
 In every case the exception arrives as an uncaught exception, never in the code that called
 `setupSerial()`, `setupClient()`, `close()`, `retarget()` or `reconnect()`, even when the emit
@@ -337,8 +340,11 @@ consumer that wants a log listens and writes its own; one that does not listen s
 **The transport owns reconnection.** After an unexpected drop, or a first attempt that fails, it
 retries until the link is up. A consumer does not need to call anything to recover, and a
 `comms_status` listener has no need to call `setupSerial()`, `setupClient()` or `reconnect()` on a
-failure: a retry is already pending. After a drop serial makes one attempt at once and then one every
-`reconnectMs`; TCP makes one every `reconnectMs`. When a drop is a write failure, `serialport` is still closing the
+failure: a retry is already pending. After a drop, serial reopens at once if the link had been up
+for at least `reconnectMs`, and then tries every `reconnectMs`. A serial link that drops sooner
+than `reconnectMs` after it opened waits `reconnectMs` first, so a port that opens and drops
+straight away is opened once per `reconnectMs`, not in a loop. TCP makes one attempt every
+`reconnectMs`. When a drop is a write failure, `serialport` is still closing the
 port as it reports it; the transport reopens as soon as that close has finished, since an open that
 overtakes it finds the device locked. A retry never replaces an attempt that is still in flight.
 
@@ -507,8 +513,15 @@ Three properties bound how long a false frame can hold things up:
 | Property | Default | Effect | `0` |
 |---|---|---|---|
 | `maxFrameLength` | 1024 | The longest frame accepted, counted as the length field counts it (frame type through the last data byte). A frame that states more is rejected as soon as its length bytes arrive, as `frame_too_long` | No limit |
-| `partialFrameTimeoutMs` | 1000 | An unfinished frame with no byte arriving for this long is rejected, as `frame_timeout`. The wait is between one and two times the value | Waits forever |
+| `partialFrameTimeoutMs` | 1000 | An unfinished frame with no byte arriving for this long is rejected, as `frame_timeout`. The wait is between one and two times the value, and one period longer after a stall (below) | Waits forever |
 | `framingLostAfterBytes` | 1024 | Bytes discarded with no valid frame among them before the `framing_lost` notice | Never sent |
+
+The timeout counts bytes the parser has processed, not bytes that have arrived. If the process is
+blocked for longer than the timeout, the timer fires before the input that was waiting is read.
+So a timer that fires more than 100 ms late rejects nothing and the frame is watched for one more
+period. The cost is that a real stray start byte seen just before such a stall is held one period
+longer. A stall that ends within 100 ms after the timeout is not recognised: a frame whose first
+byte was processed alone just before it is still rejected.
 
 Each is checked when it is assigned: a value that is not a number, is negative or is too large
 throws a `TypeError`. `maxFrameLength` and `framingLostAfterBytes` must be whole numbers.

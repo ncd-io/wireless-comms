@@ -817,3 +817,109 @@ test('the parser writes nothing to console.log', async (t) => {
 	assert.ok(notices.includes('framing_lost'));
 	assert.deepStrictEqual(lines, []);
 });
+
+// Collects the uncaught exceptions that running `fn` leads to, taking them away from the test
+// runner. The parser rethrows a listener's exception on the next tick.
+async function uncaughtFrom(fn){
+	const original = process.listeners('uncaughtException');
+	const seen = [];
+	process.removeAllListeners('uncaughtException');
+	process.on('uncaughtException', (err) => seen.push(err.message));
+	try{
+		fn();
+		await new Promise((done) => setImmediate(done));
+	}finally{
+		process.removeAllListeners('uncaughtException');
+		original.forEach((l) => process.on('uncaughtException', l));
+	}
+	return seen;
+}
+
+// The parser's emits were plain emit(): the first listener that threw cost the listeners after it
+// and the 'digi_frame' for that frame.
+test('a frame listener that throws costs neither the listeners after it nor digi_frame', async () => {
+	const { transport, digi, frames } = setup();
+	var first = 0, second = 0;
+	digi.on('receive_packet', () => { first++; throw new Error('decoder bug'); });
+	digi.on('receive_packet', () => second++);
+	var thrownInto = 0;
+	const uncaught = await uncaughtFrom(() => {
+		try{ transport.receive(rx(1).concat(rx(2))); }catch(err){ thrownInto++; }
+	});
+	assert.strictEqual(first, 2);
+	assert.strictEqual(second, 2, 'the listener after the one that throws');
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [1, 2], 'digi_frame for both frames');
+	assert.strictEqual(thrownInto, 0, 'nothing is thrown into the code that delivered the bytes');
+	assert.deepStrictEqual(uncaught, ['decoder bug', 'decoder bug'], 'each exception arrives on the next tick');
+});
+
+test('a digi_frame or protocol_comms_notice listener that throws does not stop the next one', async () => {
+	const { transport, digi, frames } = setup();
+	const late = [];
+	digi.on('digi_frame', () => { throw new Error('log bug'); });
+	digi.on('digi_frame', (f) => late.push(f.data[0]));
+	const notices = [];
+	digi.on('protocol_comms_notice', () => { throw new Error('notice bug'); });
+	digi.on('protocol_comms_notice', (n) => notices.push(n.notice));
+	const bad = rx(9);
+	bad[bad.length - 1] ^= 0xff;
+	const uncaught = await uncaughtFrom(() => transport.receive(bad.concat(rx(3))));
+	assert.deepStrictEqual(notices, ['checksum_mismatch']);
+	assert.deepStrictEqual(late, [3]);
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [3], 'the frame behind the rejected one is still read');
+	assert.deepStrictEqual(uncaught.sort(), ['log bug', 'notice bug']);
+});
+
+// The partial-frame timer sees bytes processed, not bytes arrived. Blocked past the timeout, Node
+// runs the expired timer before it reads the input that is waiting.
+function block(ms){
+	const end = performance.now() + ms;
+	while(performance.now() < end);
+}
+
+test('a partial frame is not given up by a timer that fired late: the process was blocked', async () => {
+	const { transport, digi, frames } = setup();
+	digi.partialFrameTimeoutMs = 50;
+	var stale = 0;
+	onNotice(digi, 'frame_timeout', () => stale++);
+	const frame = rx(7);
+	// The first byte alone, then the loop is blocked well past the timeout with the rest of the
+	// frame waiting. The expired timer runs first; the rest is read after it.
+	transport.receive(frame.slice(0, 1));
+	await new Promise((done) => setImmediate(done));
+	block(200);
+	await new Promise((done) => setImmediate(done));
+	assert.strictEqual(stale, 0, 'the late timer rejected nothing');
+	assert.deepStrictEqual(digi.temp, [0x7e], 'the candidate is still held');
+	transport.receive(frame.slice(1));
+	assert.deepStrictEqual(frames.map((f) => f.data[0]), [7]);
+	assert.strictEqual(stale, 0);
+});
+
+test('after a late timer, a partial frame that stays unfinished is still given up one period on', async () => {
+	const { transport, digi } = setup();
+	digi.partialFrameTimeoutMs = 50;
+	var stale = 0;
+	onNotice(digi, 'frame_timeout', () => stale++);
+	transport.receive([0x7e]);
+	await new Promise((done) => setImmediate(done));
+	block(200);
+	await new Promise((done) => setImmediate(done));
+	assert.strictEqual(stale, 0);
+	await new Promise((done) => setTimeout(done, 120));
+	assert.strictEqual(stale, 1, 'held one period longer, not for good');
+	assert.deepStrictEqual(digi.temp, []);
+});
+
+test('with no stall, a partial frame is given up after one period of silence', async () => {
+	const { transport, digi } = setup();
+	digi.partialFrameTimeoutMs = 50;
+	var stale = 0;
+	onNotice(digi, 'frame_timeout', () => stale++);
+	const started = performance.now();
+	transport.receive([0x7e]);
+	await new Promise((done) => onNotice(digi, 'frame_timeout', done));
+	const took = performance.now() - started;
+	assert.strictEqual(stale, 1);
+	assert.ok(took >= 45 && took < 150, 'one period, on the real clock: ' + took.toFixed(0) + ' ms');
+});
