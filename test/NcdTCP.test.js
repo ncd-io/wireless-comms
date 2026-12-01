@@ -893,7 +893,7 @@ test('ready, closed_comms and transport_error are gone, and close() on a new tra
 });
 
 // One status event: every emit is a full description of the link.
-test('comms_status carries the state, reason, changed, stateSince, error and target', async (t) => {
+test('comms_status carries the state, reason, stateSince, error and target, as the status getter does', async (t) => {
 	const before = Date.now();
 	const srv = await server();
 	t.after(() => srv.stop());
@@ -907,10 +907,10 @@ test('comms_status carries the state, reason, changed, stateSince, error and tar
 	const ready = up(tcp);
 	tcp.setupClient();
 	await ready;
-	assert.deepStrictEqual(Object.keys(seen[1]), ['state', 'reason', 'changed', 'stateSince', 'error', 'target']);
-	assert.deepStrictEqual(seen[1], { state: 'connected', reason: 'opened', changed: true, stateSince: seen[1].stateSince, error: null, target: { host: '127.0.0.1', port: String(srv.port) } });
+	assert.deepStrictEqual(Object.keys(seen[1]), ['state', 'reason', 'stateSince', 'error', 'target']);
+	assert.deepStrictEqual(seen[1], { state: 'connected', reason: 'opened', stateSince: seen[1].stateSince, error: null, target: { host: '127.0.0.1', port: String(srv.port) } });
 	assert.strictEqual(typeof seen[1].stateSince, 'number');
-	// The getter is the last message without `changed`.
+	// The getter returns the last message.
 	const now = tcp.status;
 	assert.deepStrictEqual(now, { state: 'connected', reason: 'opened', stateSince: seen[1].stateSince, error: null, target: { host: '127.0.0.1', port: String(srv.port) } });
 	// Nothing handed out is shared with the transport.
@@ -930,16 +930,15 @@ test('a failed attempt repeats the reason and stateSince, and the getter holds t
 	tcp.setupClient();
 	await wait(70);
 	assert.ok(seen.length >= 3);
-	assert.deepStrictEqual(seen[0], { state: 'disconnected', reason: 'starting', changed: true, stateSince: seen[0].stateSince, error: null, target: { host: '127.0.0.1', port: 1 } });
+	assert.deepStrictEqual(seen[0], { state: 'disconnected', reason: 'starting', stateSince: seen[0].stateSince, error: null, target: { host: '127.0.0.1', port: 1 } });
 	for(const s of seen.slice(1)){
-		assert.strictEqual(s.changed, false);
 		assert.strictEqual(s.reason, 'starting');
 		assert.strictEqual(s.stateSince, seen[0].stateSince);
 		assert.strictEqual(s.error.code, 'ECONNREFUSED');
 		assert.match(s.error.message, /ECONNREFUSED/);
 		assert.deepStrictEqual(Object.keys(s.error), ['code', 'message']);
 	}
-	assert.strictEqual(seen.some((s) => !s.changed && s.error === null), false, 'never unchanged and without an error');
+	assert.ok(seen.slice(1).every((s) => s.state == 'disconnected'), 'a failed attempt is an error in the same state');
 	assert.strictEqual(tcp.status.error.code, 'ECONNREFUSED');
 	assert.notStrictEqual(tcp.status.error, tcp.status.error);
 });
@@ -972,14 +971,14 @@ test('retarget() while disconnected is reported: the reason and target change, s
 	const seen = [];
 	tcp.on('comms_status', (s) => seen.push(s));
 	tcp.retarget('127.0.0.1', 2);
-	assert.deepStrictEqual(seen, [{ state: 'disconnected', reason: 'retarget', changed: true, stateSince: since, error: null, target: { host: '127.0.0.1', port: 2 } }]);
+	assert.deepStrictEqual(seen, [{ state: 'disconnected', reason: 'retarget', stateSince: since, error: null, target: { host: '127.0.0.1', port: 2 } }]);
 	assert.strictEqual(tcp.status.error, null, 'the failure against the old address is cleared');
 	// And again, to the same reason: still reported, because the target changed.
 	tcp.retarget('127.0.0.1', 3);
 	assert.strictEqual(seen.length, 2);
 	assert.deepStrictEqual(seen[1].target, { host: '127.0.0.1', port: 3 });
 	const failed = await nextError(tcp);
-	assert.deepStrictEqual([failed.reason, failed.changed, failed.stateSince, failed.target.port], ['retarget', false, since, 3]);
+	assert.deepStrictEqual([failed.state, failed.reason, failed.stateSince, failed.target.port], ['disconnected', 'retarget', since, 3]);
 });
 
 test('retarget() gives the reason retarget from init and after close() too', async (t) => {
@@ -1009,7 +1008,7 @@ test('close() on a transport stopped for no address reports closed once, and kee
 	tcp.close();
 	tcp.close();
 	assert.strictEqual(seen.length, 3, 'the second close() reports nothing');
-	assert.deepStrictEqual(seen[2], { state: 'stopped', reason: 'closed', changed: true, stateSince: seen[1].stateSince, error: null, target: { host: null, port: null } });
+	assert.deepStrictEqual(seen[2], { state: 'stopped', reason: 'closed', stateSince: seen[1].stateSince, error: null, target: { host: null, port: null } });
 	tcp.reconnect();
 	assert.strictEqual(seen.length, 3, 'and reconnect() does nothing after close()');
 });
@@ -1017,12 +1016,12 @@ test('close() on a transport stopped for no address reports closed once, and kee
 test('a reset by the far end is one emit: dropped, with the error, and the link reads down inside it', async (t) => {
 	const { tcp, socket } = await connected(t, 5000);
 	const seen = [];
-	tcp.on('comms_status', (s) => seen.push([s.state, s.reason, s.changed, s.error && s.error.code, tcp.available, tcp.write([1])]));
+	tcp.on('comms_status', (s) => seen.push([s.state, s.reason, s.error && s.error.code, tcp.available, tcp.write([1])]));
 	const gone = dropped(tcp);
 	socket.resetAndDestroy();
 	await gone;
 	await wait(30);
-	assert.deepStrictEqual(seen, [['disconnected', 'dropped', true, 'ECONNRESET', false, false]]);
+	assert.deepStrictEqual(seen, [['disconnected', 'dropped', 'ECONNRESET', false, false]]);
 	assert.notStrictEqual(tcp.tout, null, 'a re-dial is pending');
 });
 
@@ -1153,4 +1152,31 @@ test('every data listener gets every byte, whatever the one before it does', asy
 	assert.throws(() => tcp.client.emit('data', Buffer.from([1, 2, 3])), /failed on 1/, 'the first error, once, after the chunk');
 	assert.deepStrictEqual(first, [1, 2, 3]);
 	assert.deepStrictEqual(second, [1, 2, 3]);
+});
+
+// There is no flag for it: a failed attempt is an emit with an error whose state is the one seen
+// last. Every other emit that carries an error changes the state.
+test('a failed attempt can be told from a drop by comparing the state with the last one seen', async (t) => {
+	const { srv, tcp, socket } = await connected(t, 20);
+	var last = tcp.status.state;
+	const kinds = [];
+	tcp.on('comms_status', (s) => {
+		kinds.push((s.state != last ? 'state' : s.error ? 'failed attempt' : 'reason or target') + ' ' + s.state + ':' + s.reason);
+		last = s.state;
+	});
+	const gone = dropped(tcp);
+	socket.resetAndDestroy();
+	await gone;
+	await srv.stop();
+	await nextError(tcp);
+	tcp.retarget('127.0.0.1', 2);
+	tcp.retarget('127.0.0.1', 3);
+	tcp.close();
+	assert.deepStrictEqual(kinds, [
+		'state disconnected:dropped',
+		'failed attempt disconnected:dropped',
+		'reason or target disconnected:retarget',
+		'reason or target disconnected:retarget',
+		'state stopped:closed'
+	]);
 });

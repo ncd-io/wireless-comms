@@ -481,15 +481,15 @@ test('a drop is one emit that carries its cause, and available agrees with the s
 	quiet(t);
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const events = [];
-	serial.on('comms_status', (s) => events.push([s.state, s.reason, s.changed, s.error, serial.available, serial.status.state]));
+	serial.on('comms_status', (s) => events.push([s.state, s.reason, s.error, serial.available, serial.status.state]));
 	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
 	FakeSerialPort.last().simulateDrop();
 	assert.deepStrictEqual(events, [
-		['disconnected', 'starting', true, null, false, 'disconnected'],
-		['connected', 'opened', true, null, true, 'connected'],
-		['disconnected', 'dropped', true, { code: 'ERR_NCD_LINK_ERROR', message: 'Port disconnected' }, false, 'disconnected']
+		['disconnected', 'starting', null, false, 'disconnected'],
+		['connected', 'opened', null, true, 'connected'],
+		['disconnected', 'dropped', { code: 'ERR_NCD_LINK_ERROR', message: 'Port disconnected' }, false, 'disconnected']
 	]);
 	serial.close();
 });
@@ -767,7 +767,7 @@ test('ready, closed_comms and transport_error are gone, and an error from a disc
 });
 
 // One status event: every emit is a full description of the link.
-test('comms_status carries the state, reason, changed, stateSince, error and target', async () => {
+test('comms_status carries the state, reason, stateSince, error and target, as the status getter does', async () => {
 	const before = Date.now();
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const made = serial.status;
@@ -778,8 +778,8 @@ test('comms_status carries the state, reason, changed, stateSince, error and tar
 	const ready = up(serial);
 	serial.setupSerial();
 	await ready;
-	assert.deepStrictEqual(Object.keys(seen[1]), ['state', 'reason', 'changed', 'stateSince', 'error', 'target']);
-	assert.deepStrictEqual(seen[1], { state: 'connected', reason: 'opened', changed: true, stateSince: seen[1].stateSince, error: null, target: { path: '/dev/ttyFAKE', baudRate: 115200 } });
+	assert.deepStrictEqual(Object.keys(seen[1]), ['state', 'reason', 'stateSince', 'error', 'target']);
+	assert.deepStrictEqual(seen[1], { state: 'connected', reason: 'opened', stateSince: seen[1].stateSince, error: null, target: { path: '/dev/ttyFAKE', baudRate: 115200 } });
 	const now = serial.status;
 	assert.deepStrictEqual(now, { state: 'connected', reason: 'opened', stateSince: seen[1].stateSince, error: null, target: { path: '/dev/ttyFAKE', baudRate: 115200 } });
 	now.state = 'edited';
@@ -801,10 +801,10 @@ test('a failed open repeats the reason and stateSince, and the getter holds the 
 	FakeSerialPort.failOpen = 'Error Resource temporarily unavailable Cannot lock port';
 	t.mock.timers.tick(5000);
 	await tick();
-	assert.deepStrictEqual(seen.map((s) => [s.state, s.reason, s.changed, s.error && s.error.code, s.stateSince === seen[0].stateSince]), [
-		['disconnected', 'starting', true, null, true],
-		['disconnected', 'starting', false, 'ERR_NCD_OPEN_FAILED', true],
-		['disconnected', 'starting', false, 'ERR_NCD_PORT_BUSY', true]
+	assert.deepStrictEqual(seen.map((s) => [s.state, s.reason, s.error && s.error.code, s.stateSince === seen[0].stateSince]), [
+		['disconnected', 'starting', null, true],
+		['disconnected', 'starting', 'ERR_NCD_OPEN_FAILED', true],
+		['disconnected', 'starting', 'ERR_NCD_PORT_BUSY', true]
 	]);
 	assert.deepStrictEqual(serial.status.error, { code: 'ERR_NCD_PORT_BUSY', message: 'Error Resource temporarily unavailable Cannot lock port' });
 	serial.close();
@@ -839,10 +839,10 @@ test('retarget() while disconnected is reported: the reason and target change, s
 	const seen = [];
 	serial.on('comms_status', (s) => seen.push(s));
 	serial.retarget('/dev/ttyOTHER', 9600);
-	assert.deepStrictEqual(seen, [{ state: 'disconnected', reason: 'retarget', changed: true, stateSince: since, error: null, target: { path: '/dev/ttyOTHER', baudRate: 9600 } }]);
+	assert.deepStrictEqual(seen, [{ state: 'disconnected', reason: 'retarget', stateSince: since, error: null, target: { path: '/dev/ttyOTHER', baudRate: 9600 } }]);
 	assert.strictEqual(serial.status.error, null, 'the failure against the old port is cleared');
 	await tick();
-	assert.deepStrictEqual([seen[1].reason, seen[1].changed, seen[1].error.code, seen[1].target.path], ['retarget', false, 'ERR_NCD_OPEN_FAILED', '/dev/ttyOTHER']);
+	assert.deepStrictEqual([seen[1].state, seen[1].reason, seen[1].error.code, seen[1].target.path], ['disconnected', 'retarget', 'ERR_NCD_OPEN_FAILED', '/dev/ttyOTHER']);
 	serial.close();
 });
 
@@ -871,7 +871,7 @@ test('close() on a transport stopped for no path reports closed once, and keeps 
 	serial.close();
 	serial.close();
 	assert.strictEqual(seen.length, 3, 'the second close() reports nothing');
-	assert.deepStrictEqual(seen[2], { state: 'stopped', reason: 'closed', changed: true, stateSince: seen[1].stateSince, error: null, target: { path: undefined, baudRate: 115200 } });
+	assert.deepStrictEqual(seen[2], { state: 'stopped', reason: 'closed', stateSince: seen[1].stateSince, error: null, target: { path: undefined, baudRate: 115200 } });
 	serial.reconnect();
 	assert.strictEqual(seen.length, 3, 'and reconnect() does nothing after close()');
 });
@@ -915,7 +915,7 @@ test('available and _available agree with the state inside every listener, and n
 	const serial = new NcdSerial('/dev/ttyFAKE', 115200);
 	const checks = [];
 	const check = (label) => checks.push([label, serial.available, serial._available, serial.status.state == 'connected']);
-	serial.on('comms_status', (s) => check(s.state + ':' + s.reason + ':' + s.changed));
+	serial.on('comms_status', (s) => check(s.state + ':' + s.reason + (s.error ? '!' + s.error.code : '')));
 	serial.on('transport_comms_notice', (n) => check(n.notice));
 	serial.setupSerial();
 	await tick();
@@ -928,7 +928,7 @@ test('available and _available agree with the state inside every listener, and n
 	serial.reconnect();
 	serial.close();
 	const labels = checks.map((c) => c[0]);
-	for(const want of ['disconnected:starting:true', 'connected:opened:true', 'disconnected:dropped:true', 'disconnected:dropped:false', 'retry_scheduled', 'disconnected:reconnect:true', 'stopped:closed:true']){
+	for(const want of ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR', 'disconnected:dropped!ERR_NCD_OPEN_FAILED', 'retry_scheduled', 'disconnected:reconnect', 'stopped:closed']){
 		assert.ok(labels.includes(want), want + ' was seen');
 	}
 	for(const c of checks) assert.ok(c[1] === c[3] && c[2] === c[3], c[0] + ': available agrees with the state');

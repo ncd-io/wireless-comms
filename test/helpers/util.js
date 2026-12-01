@@ -18,16 +18,25 @@ function next(target, event, ms = 1000){
 	});
 }
 
-// Resolves with the next comms_status that changed to `state` (and `reason`, if given). Emits with
-// changed false, which report a failed attempt, are passed over.
+// True for a comms_status that reports a failed attempt and nothing else: it carries an error and
+// its state is the one seen last. An emit that changes the state can carry an error too (a drop,
+// or stopping for no address); that is not a failed attempt.
+function isFailure(s, lastState){
+	return s.error !== null && s.state == lastState;
+}
+// Resolves with the next comms_status that is in `state` (with `reason`, if given) and is not a
+// failed attempt.
 function nextStatus(target, state, reason, ms = 1000){
 	return new Promise((resolve, reject) => {
 		var done = false;
+		var last = target.status.state;
 		var timer = setTimeout(() => {
 			if(!done){ done = true; reject(new Error('timed out waiting for comms_status "' + state + (reason ? ':' + reason : '') + '"')); }
 		}, ms);
 		target.on('comms_status', (s) => {
-			if(done || !s.changed || s.state != state || (reason && s.reason != reason)) return;
+			var failure = isFailure(s, last);
+			last = s.state;
+			if(done || failure || s.state != state || (reason && s.reason != reason)) return;
 			done = true;
 			clearTimeout(timer);
 			resolve(s);
@@ -38,7 +47,7 @@ function nextStatus(target, state, reason, ms = 1000){
 function up(target, ms){ return nextStatus(target, 'connected', null, ms); }
 // The link went down without being asked to.
 function dropped(target, ms){ return nextStatus(target, 'disconnected', 'dropped', ms); }
-// Resolves with the next comms_status that carries an error, whether or not it changed anything.
+// Resolves with the next comms_status that carries an error, a failed attempt or not.
 function nextError(target, ms = 1000){
 	return new Promise((resolve, reject) => {
 		var done = false;
@@ -53,12 +62,14 @@ function nextError(target, ms = 1000){
 		});
 	});
 }
-// Records every comms_status on `list`: a change as 'state:reason', with '!CODE' after it when it
-// carries an error, and a failure that changed nothing as 'fail:CODE'.
+// Records every comms_status on `list`: 'state:reason', with '!CODE' after it when it carries an
+// error, or 'fail:CODE' when it is a failed attempt (see isFailure).
 function track(target, list){
+	var last = target.status.state;
 	target.on('comms_status', (s) => {
-		if(!s.changed) list.push('fail:' + s.error.code);
+		if(isFailure(s, last)) list.push('fail:' + s.error.code);
 		else list.push(s.state + ':' + s.reason + (s.error ? '!' + s.error.code : ''));
+		last = s.state;
 	});
 	return list;
 }
@@ -121,4 +132,4 @@ function quiet(t){
 	t.after(() => { console.log = log; });
 }
 
-module.exports = { next, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, wait, tick, server, quiet };
+module.exports = { next, isFailure, nextStatus, nextError, nextUncaught, up, dropped, track, errorsOf, wait, tick, server, quiet };

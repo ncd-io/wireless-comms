@@ -18,9 +18,9 @@ a.on('comms_status', (s) => {
   const b = new comms.NcdSerial(PORT, 115200);
   b.on('comms_status', (s) => {
     if (!s.error) return;
-    log('second: state', s.state + ':' + s.reason, '| changed', s.changed, '| code', s.error.code, '| message', s.error.message, '| target', JSON.stringify(s.target)); b.close();
+    log('second: state', s.state + ':' + s.reason, '| code', s.error.code, '| message', s.error.message, '| target', JSON.stringify(s.target)); b.close();
     const c = new comms.NcdSerial('/dev/ttyNOPE', 115200);
-    c.on('comms_status', (s) => { if (!s.error) return; log('missing: state', s.state + ':' + s.reason, '| changed', s.changed, '| code', s.error.code, '| message', s.error.message); c.close(); a.close(() => process.exit(0)); });
+    c.on('comms_status', (s) => { if (!s.error) return; log('missing: state', s.state + ':' + s.reason, '| code', s.error.code, '| message', s.error.message); c.close(); a.close(() => process.exit(0)); });
     c.setupSerial(); });
   b.setupSerial();
 });

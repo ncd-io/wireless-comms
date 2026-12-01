@@ -65,9 +65,9 @@ docker run --rm -v "$PWD":/wc:ro -e ONLY_SUPPORT=1 --device /dev/ttymxc2 --user 
 Values in the "Expect" column are from the test gateway (arm64, onboard UART, modem at 115200).
 Addresses, firmware and signal values are the modem's own and will differ elsewhere.
 
-Each `comms_status` is printed as `state:reason` when it changed the state or the reason, with
-`!CODE` after it if it carries an error, and as `fail:CODE` when it reports a failed attempt that
-changed nothing.
+Each `comms_status` is printed as `state:reason`, with `!CODE` after it if it carries an error. A
+failed attempt, which is an emit with an error whose state is the one before it, is printed as
+`fail:CODE`.
 
 | Section | Checks | Expect |
 |---|---|---|
@@ -90,8 +90,8 @@ There is no section E.
 
 ```
 first link ready
-second: state disconnected:starting | changed false | code ERR_NCD_PORT_BUSY | message Error Resource temporarily unavailable Cannot lock port | target {"path":"/dev/ttymxc2","baudRate":115200}
-missing: state disconnected:starting | changed false | code ERR_NCD_OPEN_FAILED | message Error: No such file or directory, cannot open /dev/ttyNOPE
+second: state disconnected:starting | code ERR_NCD_PORT_BUSY | message Error Resource temporarily unavailable Cannot lock port | target {"path":"/dev/ttymxc2","baudRate":115200}
+missing: state disconnected:starting | code ERR_NCD_OPEN_FAILED | message Error: No such file or directory, cannot open /dev/ttyNOPE
 ```
 
 ## Not covered

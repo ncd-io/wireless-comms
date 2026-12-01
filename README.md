@@ -52,12 +52,8 @@ modem.on('receive_packet', (frame) => console.log(frame.mac, frame.data));
 var started = false;
 transport.on('comms_status', (s) => {
 	// One event carries everything about the link. It also fires for every failed attempt
-	// while the link is down: `changed` is false for those, and `error` says what failed.
-	if(!s.changed){
-		console.log('still', s.state + ':', s.error.code, s.error.message);
-		return;
-	}
-	console.log('link is', s.state, '(' + s.reason + ')', s.error ? s.error.message : '');
+	// while the link is down, with `error` saying what failed.
+	console.log('link is', s.state, '(' + s.reason + ')', s.error ? s.error.code + ' ' + s.error.message : '');
 	// `connected` comes again after every reconnect: do one-time setup once.
 	if(s.state != 'connected' || started) return;
 	started = true;
@@ -168,7 +164,7 @@ usable address, or set one and call `setupClient()`, `setupSerial()` or `reconne
 
 | Event | Argument | When |
 |---|---|---|
-| `comms_status` | `{state, reason, changed, stateSince, error, target}` | The state of the link or the reason for it changed, or an attempt to bring the link up failed |
+| `comms_status` | `{state, reason, stateSince, error, target}` | Something about the link changed, or an attempt to bring it up failed |
 | `transport_comms_notice` | `{notice, ...}` | Something happened that is neither of those. For a log; safe to ignore |
 | `data` | one byte, as a number | Once per received byte |
 
@@ -178,13 +174,13 @@ Both transports emit the same events for the same situations. `ready`, `closed_c
 
 ### The link: `comms_status`
 
-`comms_status` is the only event a consumer has to listen to. Every emit describes the link in full:
+`comms_status` is the only event a consumer has to listen to. Every emit describes the link in
+full, and `transport.status` returns the same object at any time:
 
 ```js
 {
   state:      'disconnected',   // 'disconnected' | 'connected' | 'stopped'
   reason:     'dropped',        // why: set by the last change
-  changed:    false,            // true when this emit changed the state or the reason
   stateSince: 1764612345678,    // Date.now() when the transport entered this state
   error: {                      // the failure this emit reports, or null
     code:    'ECONNREFUSED',
@@ -194,31 +190,30 @@ Both transports emit the same events for the same situations. `ready`, `closed_c
 }
 ```
 
-There are two kinds of emit, told apart by `changed`:
-
-| `changed` | What happened | `error` |
-|---|---|---|
-| `true` | The state changed, or the reason for it did | The failure that caused the change, or `null` |
-| `false` | An attempt to bring the link up failed, and nothing else changed | Always set |
-
-**It fires for every failed attempt.** While the link is down that is once every `reconnectMs`, for
-as long as the outage lasts. A listener that does work when the link goes down must check `changed`,
-or it will redo that work on every retry:
+It is emitted when something about the link changes, and **once for every failed attempt to bring
+it up**. While the link is down that is once every `reconnectMs`, for as long as the outage lasts.
+Nothing in the message says which of the two an emit is, so a listener that does work when the link
+goes down or comes up must compare `state` with the last one it saw, or it will redo that work on
+every retry:
 
 ```js
 var last = 'init';
 transport.on('comms_status', (s) => {
 	showStatus(s.state, s.reason, s.error && s.error.message);
-	if(s.state == last) return;        // a retry that failed, or only the reason changed
+	if(s.state == last) return;        // a failed attempt, or only the reason or target changed
 	last = s.state;
 	if(s.state == 'connected') onLinkUp();
 	else onLinkDown();
 });
 ```
 
-`changed` alone does not say the state itself changed: `retarget()` during an outage arrives with
-`changed: true` and the state still `disconnected`. Compare `state` with the last one seen, as
-above, when that matters.
+With the last state in hand, every emit is one of three things:
+
+| Compared with the last emit | What happened | `error` |
+|---|---|---|
+| `state` is different | The link went up, went down or stopped | The failure that caused it, or `null` |
+| `state` is the same, `error` is set | An attempt to bring the link up failed | What failed |
+| `state` is the same, `error` is `null` | The reason or the target changed (see below) | `null` |
 
 **States.** A transport is always in one of four:
 
@@ -250,9 +245,10 @@ A status display can treat a short `disconnected` with the reason `inactivity`, 
 **The reason is the reason the link went down, and it stays.** `reconnect()`, `setupSerial()` and
 `setupClient()` on a link that is already `disconnected` emit nothing and leave the reason as it
 was, so a consumer that asks for a re-dial during an outage does not overwrite `dropped`. Two calls
-change the reason without changing the state, and are emitted with `changed: true`:
+are emitted without changing the state:
 
 - `retarget()` while `disconnected`: the reason becomes `retarget` and `target` the new address.
+  Each further `retarget()` is emitted too, with its new `target`.
 - `close()` on a transport that is `stopped` for `no_address`: the reason becomes `closed`.
 
 **`stateSince`** is reset only when `state` changes; a change of reason alone keeps it, and so
@@ -291,11 +287,11 @@ with the defaults a failure is reported every 10 seconds. Nothing is reported fo
 **`target`** is the address the transport is using when the emit is made, read from its fields as
 they are: `{host, port}` for `NcdTCP`, `{path, baudRate}` for `NcdSerial`.
 
-**`transport.status`** returns the last message without `changed`:
-`{state, reason, stateSince, error, target}`. Its `error` is the last failure in the current state:
-each failed attempt replaces it, and any change sets it to that change's `error`, which is `null`
-once the link is up. The object passed to a listener and the one the getter returns are fresh each
-time; editing one changes nothing in the transport.
+**`transport.status`** returns the last message, and before the first start
+`{state: 'init', reason: null, stateSince, error: null, target}`. Its `error` is the last failure
+in the current state: each failed attempt replaces it, and any change sets it to that change's
+`error`, which is `null` once the link is up. The object passed to a listener and the one the
+getter returns are fresh each time; editing one changes nothing in the transport.
 
 ### Notices: `transport_comms_notice`
 
