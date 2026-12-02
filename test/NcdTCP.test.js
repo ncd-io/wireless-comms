@@ -1250,3 +1250,110 @@ test('setupClient() on a link that is down cancels the retry that was pending', 
 	assert.strictEqual(dials.length, 1, 'the new dial was not replaced by the old retry');
 	assert.strictEqual(dials[0].destroyed, false);
 });
+
+// A drop is handled as NcdSerial handles it: a link that had been up for reconnectMs is re-dialled
+// at once, one that dropped sooner waits reconnectMs.
+test('a link that has been up for reconnectMs is re-dialled at once when it drops', async () => {
+	const srv = await server();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 400 });
+	const events = track(tcp, []);
+	const notices = [];
+	tcp.on('transport_comms_notice', (n) => notices.push(n.notice));
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	await wait(450);
+	ready = up(tcp);
+	const started = performance.now();
+	srv.sockets[0].end();
+	await ready;
+	const took = performance.now() - started;
+	assert.ok(took < 300, 'back well inside reconnectMs: ' + took.toFixed(0) + ' ms');
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
+	assert.deepStrictEqual(notices, [], 'no retry was scheduled');
+	assert.strictEqual(tcp.tout, null);
+	tcp.close();
+	await srv.stop();
+});
+
+test('a link that drops sooner than reconnectMs after connecting waits reconnectMs', async () => {
+	const srv = await server();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 300 });
+	const events = track(tcp, []);
+	const notices = [];
+	tcp.on('transport_comms_notice', (n) => notices.push(n.notice + ':' + n.delayMs));
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	const gone = dropped(tcp);
+	const started = performance.now();
+	srv.sockets[0].end();
+	await gone;
+	assert.deepStrictEqual(notices, ['retry_scheduled:300'], 'after the status emit for the drop');
+	await wait(150);
+	assert.strictEqual(srv.sockets.length, 1, 'no re-dial yet');
+	await up(tcp);
+	assert.ok(performance.now() - started >= 290, 'after reconnectMs');
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'connected:opened']);
+	tcp.close();
+	await srv.stop();
+});
+
+test('a settled link whose host is gone: the drop, one failed dial at once, then one every reconnectMs', async () => {
+	const srv = await server();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 200 });
+	const events = track(tcp, []);
+	const notices = [];
+	tcp.on('transport_comms_notice', (n) => notices.push(n.notice));
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	await wait(230);
+	const gone = dropped(tcp);
+	const started = performance.now();
+	await srv.stop();
+	await gone;
+	const failed = await nextError(tcp);
+	assert.strictEqual(failed.error.code, 'ECONNREFUSED');
+	assert.ok(performance.now() - started < 150, 'the first re-dial did not wait');
+	await wait(320);
+	assert.deepStrictEqual(events.slice(0, 4), ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'fail:ECONNREFUSED']);
+	const fails = events.filter((e) => e == 'fail:ECONNREFUSED').length;
+	assert.ok(fails >= 2 && fails <= 3, 'then one per reconnectMs, got ' + fails);
+	assert.strictEqual(events.filter((e) => e.startsWith('disconnected:dropped')).length, 1, 'one drop');
+	assert.ok(notices.includes('retry_scheduled'));
+	tcp.close();
+});
+
+test('a settled link that drops with its address cleared stops at once, without dialling', async () => {
+	const srv = await server();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 50 });
+	const events = track(tcp, []);
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	await wait(70);
+	tcp.host = '';
+	const stopped = nextStatus(tcp, 'stopped', 'no_address');
+	srv.sockets[0].end();
+	await stopped;
+	await wait(120);
+	assert.strictEqual(srv.sockets.length, 1);
+	assert.strictEqual(tcp.tout, null);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped', 'stopped:no_address!ERR_NCD_NO_ADDRESS']);
+	await srv.stop();
+});
+
+// A host that accepts every connection and closes it at once must not be dialled in a loop.
+test('a host that accepts and closes every connection is dialled once per reconnectMs', async () => {
+	const net = require('net');
+	var accepted = 0;
+	const flapper = net.createServer((socket) => { accepted++; socket.on('error', () => {}); socket.destroy(); });
+	await new Promise((done) => flapper.listen(0, '127.0.0.1', done));
+	const tcp = new NcdTCP('127.0.0.1', flapper.address().port, { reconnectMs: 100 });
+	tcp.setupClient();
+	await wait(450);
+	tcp.close();
+	await new Promise((done) => flapper.close(done));
+	assert.ok(accepted >= 3 && accepted <= 5, 'one dial per 100 ms over 450 ms, got ' + accepted);
+});

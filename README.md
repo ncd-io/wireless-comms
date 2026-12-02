@@ -340,11 +340,12 @@ consumer that wants a log listens and writes its own; one that does not listen s
 **The transport owns reconnection.** After an unexpected drop, or a first attempt that fails, it
 retries until the link is up. A consumer does not need to call anything to recover, and a
 `comms_status` listener has no need to call `setupSerial()`, `setupClient()` or `reconnect()` on a
-failure: a retry is already pending. After a drop, serial reopens at once if the link had been up
-for at least `reconnectMs`, and then tries every `reconnectMs`. A serial link that drops sooner
-than `reconnectMs` after it opened waits `reconnectMs` first, so a port that opens and drops
-straight away is opened once per `reconnectMs`, not in a loop. TCP makes one attempt every
-`reconnectMs`. When a drop is a write failure, `serialport` is still closing the
+failure: a retry is already pending. Both transports handle a drop the same way. If the link had
+been up for at least `reconnectMs`, it is reopened or re-dialled at once, and then every
+`reconnectMs` until it is up. A link that drops sooner than `reconnectMs` after it came up waits
+`reconnectMs` first, so a port that opens and drops straight away, or a host that accepts and
+closes every connection, is tried once per `reconnectMs`, not in a loop. A `retry_scheduled`
+notice follows the drop only when it waits. When a serial drop is a write failure, `serialport` is still closing the
 port as it reports it; the transport reopens as soon as that close has finished, since an open that
 overtakes it finds the device locked. A retry never replaces an attempt that is still in flight.
 
