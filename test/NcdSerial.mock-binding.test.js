@@ -174,7 +174,8 @@ test('a close of the transport\'s own that never returns is given up on after re
 	await failed;
 	await wait(30);
 	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:dropped!ERR_NCD_LINK_ERROR'], 'still waiting for the close');
-	await wait(80);
+	// Given up on after reconnectMs (60 ms), then the pause before the reopen (50 ms).
+	await wait(160);
 	assert.strictEqual(events[3], 'fail:ERR_NCD_OPEN_FAILED', 'a reopen was attempted once the close was given up on');
 	assert.notStrictEqual(serial.tout, null, 'and the usual retries follow');
 	var called = false;

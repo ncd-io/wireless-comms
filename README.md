@@ -128,7 +128,7 @@ The constructors do no I/O. Call `setupSerial()` on an `NcdSerial`, or `setupCli
 | Option | Transport | Default | Meaning |
 |---|---|---|---|
 | `reconnectMs` | both | `5000` | Milliseconds to wait before a retry. Above 0, at most 2147483647 |
-| `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and re-dialled at once, reported as `disconnected` with the reason `inactivity`. `0` or `false` turns this off. At most 2147483 |
+| `inactivityTimeoutSec` | `NcdTCP` | `900` | Seconds without traffic after which the socket is closed and re-dialled after the short pause, reported as `disconnected` with the reason `inactivity`. `0` or `false` turns this off. At most 2147483 |
 | `connectTimeoutMs` | `NcdTCP` | `5000` | Milliseconds a dial may take before it is given up and reported, with the code `ERR_NCD_CONNECT_TIMEOUT`. `0` leaves it to the operating system, which can take minutes |
 | `keepAlive` | `NcdTCP` | `true` | Whether TCP keepalive is on |
 | `keepAliveInitialDelayMs` | `NcdTCP` | `0` | Idle milliseconds before the first keepalive probe. See below |
@@ -232,7 +232,7 @@ to act. A transport never returns to `init`.
 | `starting` | The transport was started, from `init` or `stopped` | `null` |
 | `opened` | The link came up, the first time or again | `null` |
 | `dropped` | A link that was up went down without being asked to | The cause, or `null` for a clean close by a TCP peer |
-| `reconnect` | `reconnect()` took a live link down; it reopens after `reconnectMs` | `null` |
+| `reconnect` | `reconnect()` took a live link down; it is reopened after the short pause | `null` |
 | `retarget` | `retarget()` was called, whatever the state was | `null` |
 | `replaced` | `setupSerial()` or `setupClient()` was called on a live link | `null` |
 | `inactivity` | A TCP link was quiet for `inactivityTimeoutSec` and is being re-dialled | `null` |
@@ -341,8 +341,8 @@ consumer that wants a log listens and writes its own; one that does not listen s
 retries until the link is up. A consumer does not need to call anything to recover, and a
 `comms_status` listener has no need to call `setupSerial()`, `setupClient()` or `reconnect()` on a
 failure: a retry is already pending. Both transports handle a drop the same way. If the link had
-been up for at least `reconnectMs`, it is reopened or re-dialled at once, and then every
-`reconnectMs` until it is up. A link that drops sooner than `reconnectMs` after it came up waits
+been up for at least `reconnectMs`, it is reopened or re-dialled after the short pause described
+below, and then every `reconnectMs` until it is up. A link that drops sooner than `reconnectMs` after it came up waits
 `reconnectMs` first, so a port that opens and drops straight away, or a host that accepts and
 closes every connection, is tried once per `reconnectMs`, not in a loop. A `retry_scheduled`
 notice follows the drop only when it waits. When a serial drop is a write failure, `serialport` is still closing the
@@ -353,8 +353,8 @@ overtakes it finds the device locked. A retry never replaces an attempt that is 
 |---|---|
 | `setupSerial()`, `setupClient()` | Opens the link, cancelling any retry that was pending. Called on a transport that already has one, replaces it: the status is `disconnected` (`replaced`), and writes are refused, until it is `connected` again |
 | `write(bytes, cb)` | Sends an array of bytes or a `Buffer`. See below |
-| `retarget(...)` | Points the transport at another address and opens it at once. See below |
-| `reconnect()` | Drops the link if it is up and reopens it after `reconnectMs`. If the link is down, makes sure an attempt is pending or in flight, and emits nothing: an attempt already in flight is left to succeed or to report its failure. A live link goes to `disconnected` (`reconnect`); a transport that was never started, or is `stopped` for `no_address`, to `disconnected` (`starting`) |
+| `retarget(...)` | Points the transport at another address and opens it, after the short pause if it replaces a link. See below |
+| `reconnect()` | Drops the link if it is up and reopens it after the short pause, not after `reconnectMs`; if that attempt fails, the usual retries follow. If the link is down, makes sure an attempt is pending or in flight, and emits nothing: an attempt already in flight is left to succeed or to report its failure. A live link goes to `disconnected` (`reconnect`); a transport that was never started, or is `stopped` for `no_address`, to `disconnected` (`starting`) |
 | `close(cb)` | Stops: cancels any pending retry and closes the link, even one that is still opening. The status becomes `stopped` (`closed`). `cb`, if given, is called with no arguments once the link is down. The link stays closed, and `reconnect()` does nothing, until `setupSerial()` or `setupClient()` is called again. May be called from a `comms_status` listener to stop the automatic retry |
 | `on(event, fn)`, `removeListener(event, fn)` | Attach and detach listeners |
 | `NcdSerial.list()` | Static. Resolves with the serial ports `serialport` reports |
@@ -397,10 +397,21 @@ older code used, reads the same value. Neither can be written: an assignment to 
 `_available` throws a `TypeError` in strict code (any class body or ES module) and does nothing
 elsewhere. To take a link down, call `reconnect()`, `retarget()` or `close()`.
 
-**Reopening a serial port.** A port that has just been closed holds the device for a moment
-longer. `setupSerial()` and `retarget()` wait for the port they replace to let go before they open
-the next one, so they may be called straight after `close()`, or on a port that is open, without a
-lock error. If that close never finishes, they stop waiting after `reconnectMs`.
+**The short pause before a link is replaced.** Whenever a transport replaces a port or socket
+(`reconnect()`, `setupSerial()` or `setupClient()` on a transport that has one, `retarget()`, the
+TCP inactivity timeout, and the first attempt after a drop), it first waits for the old one to be
+closed and then 50 ms more, on both transports. The far end needs that moment. An ethernet modem
+that takes one connection at a time refuses a dial that arrives while it still holds the old
+connection, and a refused dial costs a whole `reconnectMs`: measured against one, half of the
+dials made straight after a close were refused and none made 5 ms or more after it. A serial port
+that has just been closed holds the device for a moment longer in the same way.
+
+So these calls may be made straight after `close()`, or on a link that is up, and the outage is
+about the pause plus the time to open or dial. While it lasts the status is `disconnected`,
+writes are refused, and the attempt counts as in flight: a `reconnect()` or a retry leaves it
+alone, and `close()` cancels it. The retries that follow a failed attempt wait `reconnectMs`,
+not the pause. If the close of a serial port never finishes, the wait for it is given up after
+`reconnectMs`.
 
 **Listing ports.** `NcdSerial.list()` reports what `serialport` reports. On Linux that needs
 `udevadm` on the system, and it lists only ports with common names (`ttyS`, `ttyUSB`, `ttyACM`,

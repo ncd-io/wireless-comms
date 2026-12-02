@@ -75,7 +75,7 @@ failed attempt, which is an emit with an error whose state is the one before it,
 | B | The port opens. Then AT `SH`, `SL`, `ID`, `VR`, `AP`, `AO`, `BD`, `NP`, `DB`, and 20 × `SL` | `available true` within about 15 ms; every command `OK`; `AP` 01, `AO` 00, `BD` 07; 3 to 5 ms each |
 | C | `withTimeout(1)`, then `ND` with a 2 s limit | The first rejects within a few ms. `ND` gives a first answer if a module is in range, otherwise times out at 2 s; either is fine |
 | D | Listens for 30 s | Counts of sensor frames, senders, frame types and notices. `receive_packet: 0` means no sensor transmitted, not a fault |
-| F | `reconnect()`, `close(cb)`, then `setupSerial()` at once | A write in the gap is refused at once; back after about 5 s; `close` calls back in a few ms; the port reopens and answers |
+| F | `reconnect()`, `close(cb)`, then `setupSerial()` at once | A write in the gap is refused at once; back after the 50 ms pause plus the time to open (it was about 5 s before `reconnect()` stopped waiting `reconnectMs`; not rerun on the gateway since); `close` calls back in a few ms; the port reopens and answers |
 | J | A second transport opens the held port | `disconnected:starting`, then `fail:ERR_NCD_PORT_BUSY` on every attempt; the first link still answers |
 | K | TCP to the modem, through a loopback bridge the script starts | AT commands answer |
 | L | A stray `0x7E` ahead of a response; the bridge stopped, restarted, and never reachable | One `frame_too_long` notice and the response still resolves. Stopped: `disconnected:dropped` once, then `fail:ECONNREFUSED` per attempt. Restarted: `connected:opened`. Never reachable: `disconnected:starting`, then `fail:ECONNREFUSED` only, and no `disconnected:dropped` |

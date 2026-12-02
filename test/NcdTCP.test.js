@@ -1071,7 +1071,7 @@ test('available and _available agree with the state inside every listener, and n
 	await up(tcp, 500);
 	tcp.close();
 	const labels = checks.map((c) => c[0]);
-	for(const want of ['disconnected:starting', 'connected:opened', 'inactivity_timeout', 'disconnected:inactivity', 'disconnected:reconnect', 'retry_scheduled', 'stopped:closed']){
+	for(const want of ['disconnected:starting', 'connected:opened', 'inactivity_timeout', 'disconnected:inactivity', 'disconnected:reconnect', 'stopped:closed']){
 		assert.ok(labels.includes(want), want + ' was seen');
 	}
 	for(const c of checks) assert.ok(c[1] === c[3] && c[2] === c[3], c[0] + ': available agrees with the state');
@@ -1080,13 +1080,21 @@ test('available and _available agree with the state inside every listener, and n
 	assert.strictEqual(tcp.available, false);
 });
 
-test('reconnect() reports the change before the retry_scheduled notice', async (t) => {
+test('reconnect() reports the change, and before the retry_scheduled notice when there is one', async (t) => {
 	const { tcp } = await connected(t, 5000);
 	const order = [];
 	tcp.on('comms_status', (s) => order.push(s.state + ':' + s.reason));
 	tcp.on('transport_comms_notice', (n) => order.push(n.notice + ' seen as ' + tcp.status.state));
 	tcp.reconnect();
-	assert.deepStrictEqual(order, ['disconnected:reconnect', 'retry_scheduled seen as disconnected']);
+	assert.deepStrictEqual(order, ['disconnected:reconnect'], 'a live link is replaced: nothing is scheduled');
+	// A transport that was never started is started by a retry.
+	const fresh = new NcdTCP('127.0.0.1', 9, { reconnectMs: 5000 });
+	const second = [];
+	fresh.on('comms_status', (s) => second.push(s.state + ':' + s.reason));
+	fresh.on('transport_comms_notice', (n) => second.push(n.notice + ' seen as ' + fresh.status.state));
+	fresh.reconnect();
+	assert.deepStrictEqual(second, ['disconnected:starting', 'retry_scheduled seen as disconnected']);
+	fresh.close();
 });
 
 // A listener that throws must stop neither the other listeners nor the recovery.
@@ -1141,7 +1149,10 @@ test('a listener that throws inside close() or reconnect() does not reach the ca
 	var uncaught = nextUncaught();
 	assert.doesNotThrow(() => tcp.reconnect());
 	assert.match((await uncaught).message, /listener failed in a call/);
-	assert.notStrictEqual(tcp.tout, null, 'the re-dial was still scheduled');
+	uncaught = nextUncaught();
+	await wait(150);
+	assert.strictEqual(tcp.available, true, 'the re-dial still happened');
+	await uncaught;
 	uncaught = nextUncaught();
 	assert.doesNotThrow(() => tcp.close());
 	await uncaught;
@@ -1356,4 +1367,112 @@ test('a host that accepts and closes every connection is dialled once per reconn
 	tcp.close();
 	await new Promise((done) => flapper.close(done));
 	assert.ok(accepted >= 3 && accepted <= 5, 'one dial per 100 ms over 450 ms, got ' + accepted);
+});
+
+// A socket that replaces another is dialled only once the old one has closed and the pause has
+// passed. A modem that takes one connection refuses a dial that arrives while it holds the old one.
+// This server notes how long after each socket closed the next connection arrived.
+function gapServer(){
+	const net = require('net');
+	const gaps = [];
+	var closedAt = null, open = 0, overlapped = 0;
+	const srv = net.createServer((socket) => {
+		if(open > 0) overlapped++;
+		if(closedAt !== null) gaps.push(performance.now() - closedAt);
+		open++;
+		socket.on('error', () => {});
+		socket.on('close', () => { open--; closedAt = performance.now(); });
+	});
+	return new Promise((done) => srv.listen(0, '127.0.0.1', () => done({
+		port: srv.address().port, gaps, overlapped: () => overlapped,
+		stop: () => new Promise((r) => { srv.close(r); srv.closeAllConnections && srv.closeAllConnections(); })
+	})));
+}
+
+test('reconnect(), setupClient(), retarget() and the inactivity timeout dial only after the old socket closed and the pause', async () => {
+	const srv = await gapServer();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 5000, inactivityTimeoutSec: 0 });
+	const events = track(tcp, []);
+	const notices = [];
+	tcp.on('transport_comms_notice', (n) => notices.push(n.notice));
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	const took = [];
+	for(const replace of [() => tcp.reconnect(), () => tcp.setupClient(), () => tcp.retarget('127.0.0.1', srv.port), () => tcp.reconnect()]){
+		ready = up(tcp, 1000);
+		const started = performance.now();
+		replace();
+		assert.strictEqual(tcp.available, false);
+		await ready;
+		took.push(performance.now() - started);
+	}
+	// The inactivity timeout replaces the link the same way.
+	tcp.retarget('127.0.0.1', srv.port, { inactivityTimeoutSec: 0.1 });
+	await up(tcp, 1000);
+	await nextStatus(tcp, 'disconnected', 'inactivity', 1000);
+	await up(tcp, 1000);
+	tcp.close();
+	await wait(20);
+	assert.strictEqual(srv.overlapped(), 0, 'never two connections at once');
+	assert.strictEqual(srv.gaps.length, 6);
+	for(const gap of srv.gaps) assert.ok(gap >= 40, 'the far end had the pause to itself: ' + gap.toFixed(0) + ' ms');
+	for(const ms of took) assert.ok(ms >= 45 && ms < 400, 'back after the pause, not after reconnectMs: ' + ms.toFixed(0) + ' ms');
+	assert.deepStrictEqual(events.slice(0, 9), ['disconnected:starting', 'connected:opened', 'disconnected:reconnect', 'connected:opened', 'disconnected:replaced', 'connected:opened', 'disconnected:retarget', 'connected:opened', 'disconnected:reconnect']);
+	assert.ok(!notices.includes('retry_scheduled'), 'no retry was scheduled');
+	await srv.stop();
+});
+
+test('a settled link that drops is re-dialled after the pause', async () => {
+	const srv = await server();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 200 });
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	await wait(230);
+	ready = up(tcp, 1000);
+	const started = performance.now();
+	srv.sockets[0].destroy();
+	await ready;
+	const took = performance.now() - started;
+	assert.ok(took >= 45 && took < 190, 'after the pause and before reconnectMs: ' + took.toFixed(0) + ' ms');
+	tcp.close();
+	await srv.stop();
+});
+
+test('close() during the pause: nothing is dialled, and close(cb) is called', async () => {
+	const srv = await gapServer();
+	const tcp = new NcdTCP('127.0.0.1', srv.port, { reconnectMs: 5000, inactivityTimeoutSec: 0 });
+	const events = track(tcp, []);
+	var ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	tcp.reconnect();
+	await wait(10);
+	var called = false;
+	tcp.close(() => { called = true; });
+	await wait(150);
+	assert.strictEqual(called, true);
+	assert.strictEqual(srv.gaps.length, 0, 'no second connection was made');
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'disconnected:reconnect', 'stopped:closed']);
+	// Calling reconnect() again during the pause leaves the one attempt alone.
+	ready = up(tcp);
+	tcp.setupClient();
+	await ready;
+	tcp.reconnect();
+	tcp.reconnect();
+	tcp.reconnect();
+	await up(tcp, 1000);
+	await wait(100);
+	assert.strictEqual(srv.gaps.length, 2, 'one new connection for the three calls');
+	tcp.close();
+	await srv.stop();
+});
+
+test('reconnect() on a live link with the address cleared does not throw: the transport stops', async (t) => {
+	const { tcp, events } = await connected(t);
+	tcp.host = '';
+	assert.doesNotThrow(() => tcp.reconnect());
+	await wait(100);
+	assert.deepStrictEqual(events, ['disconnected:starting', 'connected:opened', 'stopped:no_address!ERR_NCD_NO_ADDRESS']);
 });
