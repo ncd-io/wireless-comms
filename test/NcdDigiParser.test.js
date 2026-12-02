@@ -922,7 +922,11 @@ test('with no stall, a partial frame is given up after one period of silence', a
 	onNotice(digi, 'frame_timeout', () => stale++);
 	const started = performance.now();
 	transport.receive([0x7e]);
-	await new Promise((done) => onNotice(digi, 'frame_timeout', done));
+	// The parser's timer is unref'd, so this one holds the loop open while the test waits on it.
+	await new Promise((done, fail) => {
+		const giveUp = setTimeout(() => fail(new Error('the partial frame was never given up')), 3000);
+		onNotice(digi, 'frame_timeout', () => { clearTimeout(giveUp); done(); });
+	});
 	const took = performance.now() - started;
 	assert.strictEqual(stale, 1);
 	// At least one period. No upper bound to the millisecond: a timer that runs late on a busy
